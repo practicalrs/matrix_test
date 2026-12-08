@@ -184,6 +184,41 @@ pub enum AppError {
         source: BoxError,
     },
 
+    #[error("room {room} is already in the left state; nothing was sent to the homeserver")]
+    RoomAlreadyLeft { room: String },
+
+    #[error("cannot leave room {room}: membership is `{membership}`. {reason}")]
+    LeaveUnsupported {
+        room: String,
+        membership: String,
+        reason: &'static str,
+    },
+
+    #[error(
+        "leaving {room} would also leave its predecessor room(s), because the SDK leaves the whole upgrade chain:\n{rooms}\nNothing was left. Re-run with --include-predecessors to leave them all"
+    )]
+    PredecessorsWouldBeLeft { room: String, rooms: String },
+
+    #[error(
+        "room {room} has a cyclic predecessor chain (through {cycle_at}); the SDK's leave operation would not terminate, so it was not called"
+    )]
+    PredecessorCycle { room: String, cycle_at: String },
+
+    #[error("the homeserver is rate-limiting requests; wait a little and retry")]
+    RateLimited(#[source] BoxError),
+
+    #[error("could not leave {room}")]
+    Leave {
+        room: String,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error(
+        "the homeserver accepted leaving {room}, but after synchronizing the room is still `{membership}`"
+    )]
+    LeaveNotConfirmed { room: String, membership: String },
+
     #[error("could not listen for Ctrl+C")]
     Signal(#[source] std::io::Error),
 }

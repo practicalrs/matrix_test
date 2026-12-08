@@ -1,15 +1,18 @@
 //! Room discovery and joining through the Matrix SDK.
 //!
 //! Everything here reads the SDK's local state (filled by sync) except
-//! `join`, which calls the homeserver through the SDK.
+//! `join` and `leave`, which call the homeserver through the SDK.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use matrix_sdk::ruma::api::error::ErrorKind;
+use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedRoomOrAliasId, OwnedServerName, RoomId, RoomOrAliasId};
 use matrix_sdk::{Client, EncryptionState, Room, RoomDisplayName, RoomState};
 
-use crate::app::models::{RoomEncryptionState, RoomFilter, RoomMembership, RoomSummary};
+use crate::app::models::{
+    LeavePlan, PredecessorRoom, RoomEncryptionState, RoomFilter, RoomMembership, RoomSummary,
+};
 use crate::error::{AppError, Result};
 
 /// Lists rooms from local state, sorted by display name then room ID.
@@ -110,8 +113,29 @@ fn membership(state: RoomState) -> RoomMembership {
         RoomState::Joined => RoomMembership::Joined,
         RoomState::Invited => RoomMembership::Invited,
         RoomState::Left => RoomMembership::Left,
-        RoomState::Knocked => RoomMembership::Other("knocked".to_owned()),
-        RoomState::Banned => RoomMembership::Other("banned".to_owned()),
+        RoomState::Knocked => RoomMembership::Knocked,
+        RoomState::Banned => RoomMembership::Banned,
+    }
+}
+
+/// The user's membership, telling a ban apart from a leave. `/sync` puts
+/// rooms the user was banned from in its `leave` section, and the SDK marks
+/// them `Left`; the user's own member event in room state says `ban`.
+async fn own_membership(client: &Client, room: &Room) -> RoomMembership {
+    let state = room.state();
+    if state != RoomState::Left {
+        return membership(state);
+    }
+    let Some(user_id) = client.user_id() else {
+        return RoomMembership::Left;
+    };
+    match room.get_member_no_sync(user_id).await {
+        Ok(Some(member)) if *member.membership() == MembershipState::Ban => RoomMembership::Banned,
+        Ok(_) => RoomMembership::Left,
+        Err(e) => {
+            tracing::warn!(room_id = %room.room_id(), error = %e, "could not read own member event");
+            RoomMembership::Left
+        }
     }
 }
 
@@ -192,6 +216,99 @@ fn map_join_error(e: matrix_sdk::Error, target: &RoomOrAliasId, homeserver: &str
     }
 }
 
+/// Works out from local state what `Room::leave` would touch. `Ok(None)` if
+/// the room is not known locally.
+///
+/// `Room::leave` walks the chain of `m.room.create` predecessors through the
+/// rooms the client knows, and leaves every one that is joined, invited or
+/// knocked. This walk mirrors it, so the caller can show or refuse it first.
+/// Unlike the SDK's walk, it stops on a cycle: the SDK's loop would never end.
+pub async fn leave_plan(client: &Client, room_id: &RoomId) -> Result<Option<LeavePlan>> {
+    let Some(room) = client.get_room(room_id) else {
+        return Ok(None);
+    };
+    let mut seen = BTreeSet::from([room.room_id().to_owned()]);
+    let mut predecessors = Vec::new();
+    let mut unknown_predecessor = None;
+    let mut current = room.clone();
+    while let Some(predecessor) = current.predecessor_room() {
+        if !seen.insert(predecessor.room_id.clone()) {
+            return Err(AppError::PredecessorCycle {
+                room: room_id.to_string(),
+                cycle_at: predecessor.room_id.to_string(),
+            });
+        }
+        let Some(previous) = client.get_room(&predecessor.room_id) else {
+            unknown_predecessor = Some(predecessor.room_id.to_string());
+            break;
+        };
+        predecessors.push(PredecessorRoom {
+            room_id: previous.room_id().to_string(),
+            membership: membership(previous.state()),
+            confirmed_by_tombstone: previous
+                .successor_room()
+                .is_some_and(|s| s.room_id == current.room_id()),
+        });
+        current = previous;
+    }
+    Ok(Some(LeavePlan {
+        room_id: room_id.to_string(),
+        previous: own_membership(client, &room).await,
+        predecessors,
+        unknown_predecessor,
+    }))
+}
+
+/// Leaves a joined room or rejects an invitation through `Room::leave`.
+///
+/// The caller checks the membership first: `Room::leave` returns `Ok` without
+/// sending anything for a left or banned room. The SDK also leaves
+/// predecessor rooms, and treats an `M_FORBIDDEN` answer as "already left".
+pub async fn leave(client: &Client, room_id: &RoomId) -> Result<()> {
+    let room = client.get_room(room_id).ok_or_else(|| AppError::Leave {
+        room: room_id.to_string(),
+        source: "the room disappeared from local state".into(),
+    })?;
+    let state = room.state();
+    if !matches!(state, RoomState::Joined | RoomState::Invited) {
+        return Err(AppError::LeaveUnsupported {
+            room: room_id.to_string(),
+            membership: membership(state).to_string(),
+            reason: "Only joined rooms and invitations can be left.",
+        });
+    }
+    tracing::info!(room_id = %room_id, "leave operation started");
+    match room.leave().await {
+        Ok(()) => {
+            tracing::info!(room_id = %room_id, "leave operation succeeded");
+            Ok(())
+        }
+        Err(e) => {
+            tracing::warn!(room_id = %room_id, error = %e, "leave operation failed");
+            Err(map_leave_error(e, room_id, client.homeserver().as_str()))
+        }
+    }
+}
+
+fn map_leave_error(e: matrix_sdk::Error, room_id: &RoomId, homeserver: &str) -> AppError {
+    let room = room_id.to_string();
+    match e.client_api_error_kind() {
+        Some(ErrorKind::UnknownToken { .. }) => AppError::SessionRejected(Box::new(e)),
+        Some(ErrorKind::LimitExceeded(_)) => AppError::RateLimited(Box::new(e)),
+        _ if super::synchronization::is_network_error(&e) => AppError::HomeserverUnreachable {
+            url: homeserver.to_owned(),
+            source: Box::new(e),
+        },
+        _ => match e {
+            matrix_sdk::Error::StateStore(_) => AppError::LocalState(Box::new(e)),
+            _ => AppError::Leave {
+                room,
+                source: Box::new(e),
+            },
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,10 +351,8 @@ mod tests {
         assert_eq!(membership(RoomState::Joined), RoomMembership::Joined);
         assert_eq!(membership(RoomState::Invited), RoomMembership::Invited);
         assert_eq!(membership(RoomState::Left), RoomMembership::Left);
-        assert_eq!(
-            membership(RoomState::Banned),
-            RoomMembership::Other("banned".to_owned())
-        );
+        assert_eq!(membership(RoomState::Banned), RoomMembership::Banned);
+        assert_eq!(membership(RoomState::Knocked), RoomMembership::Knocked);
     }
 
     #[test]
@@ -255,5 +370,13 @@ mod tests {
             );
         }
         assert!(parse_room_id("#alias:matrix.localhost").is_err());
+
+        // Room version 12 IDs have no server part; both forms are kept as is.
+        for id in [
+            "!9M9DRnIiOU0wSJrMXQGvvwl2nMfkZ8KbMt_IrbzEkIg",
+            "!opaque_id:matrix.localhost",
+        ] {
+            assert_eq!(parse_room_id(id).unwrap().as_str(), id);
+        }
     }
 }

@@ -28,6 +28,18 @@ pub(crate) fn printable(text: &str) -> String {
         .collect()
 }
 
+/// An error and its causes on one line: `outer: cause: root cause`.
+pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

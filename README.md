@@ -6,6 +6,7 @@ A small headless Matrix client in Rust, built on `matrix-sdk` 0.20.
   store, restoring the session after a restart, and logout.
 - Phase 2 (`doc/phase2.md`): synchronization with a saved checkpoint, room
   discovery (joined, invited and left rooms), and joining rooms.
+- Phase 2.5 (`doc/phase2.5.md`): leaving rooms and rejecting invitations.
 
 There is no chat UI, and message contents are never shown.
 
@@ -61,6 +62,20 @@ cargo run -- --profile alice rooms join '#rust-playground:matrix.localhost'
 cargo run -- --profile alice rooms join '!id:other.server' --via other.server
 ```
 
+### Leaving rooms and rejecting invitations
+
+```bash
+# Leave a joined room, or reject an invitation (same command)
+cargo run -- --profile alice rooms leave '!9M9DRnIiOU0wSJrMXQGvvwl2nMfkZ8KbMt_IrbzEkIg'  # room v12
+cargo run -- --profile alice rooms leave '!opaque:matrix.localhost'                      # legacy
+
+# The room replaced an older one: leave the whole upgrade chain
+cargo run -- --profile alice rooms leave '!new' --include-predecessors
+```
+
+Only room IDs are accepted, not aliases. They are parsed with ruma's
+`RoomId` and kept exactly as typed: no server name is added or removed.
+
 `--homeserver` defaults to `http://localhost:8008`. `--profile` defaults to
 `default`. `--data-dir DIR` overrides the data directory.
 
@@ -74,7 +89,7 @@ Under the platform data directory (`~/.local/share/matrix-chat` on Linux):
 ```text
 profiles/<profile>/session.json   # 0600: homeserver URL, store path, store passphrase, Matrix session
 profiles/<profile>/sdk-store/     # SQLite stores, encrypted with the passphrase
-profiles/<profile>/lock           # advisory lock, held by sync/join/logout
+profiles/<profile>/lock           # advisory lock, held by sync/join/leave/logout
 ```
 
 Directories are created with mode 0700. `session.json` is written atomically
@@ -122,11 +137,77 @@ but before the checkpoint was written, the next run sends the older token
 and gets some events again. The SDK handles events it has already seen;
 the app does not claim exactly-once delivery.
 
-**One process per profile.** `sync once`, `sync watch`, `rooms join` and
-`logout` take an exclusive lock on `profiles/<profile>/lock`, so a second
+**One process per profile.** `sync once`, `sync watch`, `rooms join`,
+`rooms leave` and `logout` take an exclusive lock on `profiles/<profile>/lock`, so a second
 writer fails with "profile is in use". `rooms list` and `rooms show` only
 read, so they still work while `sync watch` runs. Profiles do not share
 anything, so Alice and Bob can sync at the same time.
+
+## How leaving works
+
+`rooms leave` takes the profile lock, restores the session, and then:
+
+1. **Checks local state.** The room must be known locally, which takes a
+   previous sync. It must be `joined` or `invited`:
+   - `left`: refused, and nothing is sent. This check matters because
+     `Room::leave` returns `Ok` without sending anything for a left or
+     banned room, so success would otherwise be reported falsely.
+   - `banned`: refused. `/sync` lists such a room under `leave` and the
+     SDK marks it `Left`, so the app reads the user's own member event to
+     tell a ban from a leave.
+   - `knocked`: refused, because withdrawing a knock is out of scope.
+2. **Looks at predecessors.** See below.
+3. **Calls `Room::leave()`.** The SDK sends `POST /rooms/{id}/leave`, then
+   marks the room `Left` in its store. For an invitation it also calls
+   `Room::forget()`, which sends `/forget` and deletes the room from the
+   store. A forget failure is only logged by the SDK.
+4. **Runs one incremental sync** from the saved checkpoint, then reads the
+   room again.
+5. **Reports four things separately:**
+   - the leave result (`left` or `invitation rejected`);
+   - whether the sync worked;
+   - the local state afterwards (`left`, or not kept locally);
+   - each predecessor's state.
+
+   If the sync fails after a successful leave, the command reports
+   "Leave operation: successful / Synchronization: failed" and exits 0,
+   like `rooms join`.
+
+**Local state is not the same as the leave result.** A room missing from
+local state after leaving is not treated as a failure. Missing can mean
+the SDK forgot an invitation, or the server forgot the room. The room is
+never re-added by hand. Synapse delivers the user's own leave event in the
+next incremental sync. In testing, a rejected invitation was therefore
+forgotten by the SDK and then recorded again as `left` by the follow-up
+sync. The command prints this case explicitly.
+
+### Predecessor rooms (SDK semantics)
+
+`Room::leave()` follows the chain of `predecessor` fields in each room's
+`m.room.create` event, through rooms the client knows locally. It stops at
+the first room it does not know. It leaves every room in the chain that
+is joined, invited or knocked, up to 5 at a time. It returns an error only
+if the selected room fails; a failure on a predecessor is only logged as
+a warning. It never follows successors, so leaving an old, tombstoned room
+leaves only that room (tested).
+
+The `predecessor` field is set by whoever created the newer room, and the
+SDK does not check it. In testing, Bob created a room whose create event
+named "P25 Victim", a room Alice had joined, as its predecessor, and
+invited Alice. Rejecting that invitation through `Room::leave()` also
+removed Alice from "P25 Victim". So the app:
+
+- works out the chain the same way before calling the SDK;
+- marks each predecessor as confirmed only if its own
+  `m.room.tombstone` points back at the next room in the chain;
+- refuses, and lists the affected rooms, when any predecessor would be
+  left, unless `--include-predecessors` is given;
+- after the leave, reports each predecessor's local state, because the
+  SDK does not report a failed predecessor;
+- refuses a cyclic chain. The SDK's loop has no cycle check and would not
+  terminate.
+
+The app does not send its own `/leave` request to get around this.
 
 ## Optional live tests
 
@@ -174,3 +255,23 @@ and check that a wrong password leaves no session behind.
   rode out a 20-second outage through SDK retries, then received an
   invitation sent during the outage. With the homeserver down, `sync once`
   fails in about a second with "homeserver ... is unreachable".
+- **A forged predecessor blocks a plain rejection.** The app can't reject
+  such an invitation without also leaving the claimed predecessor, because
+  `Room::leave()` always walks the chain. Leave the predecessor first and
+  then reject the invitation, or accept that both are left with
+  `--include-predecessors`.
+- **The SDK treats `M_FORBIDDEN` on `/leave` as "already left".** It marks
+  the room left locally and returns `Ok`. If the server still considers
+  the user a member, local state is wrong until a sync reports otherwise.
+  When the follow-up sync brings back the old membership, the command
+  fails with "still `joined`". A server that sends nothing for the room
+  can't be detected.
+- **Some cases were not tested live.** Rate limiting maps to "rate-limiting
+  requests" after the SDK's own retries. A cyclic predecessor chain can't
+  be created on a single Synapse, because room IDs are assigned by the
+  server. These cases are handled in code but were not exercised.
+- **Tested outage (Phase 2.5).** Docker was not accessible here. Alice's
+  homeserver URL was pointed first at a closed port, where the leave failed
+  with "unreachable" and the server still showed `join`. It was then
+  pointed at a proxy that failed `/sync` once the leave was through, which
+  produced "Leave operation: successful / Synchronization: failed".

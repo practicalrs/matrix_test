@@ -6,10 +6,13 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use matrix_sdk::Client;
-use matrix_sdk::ruma::{OwnedServerName, ServerName};
+use matrix_sdk::ruma::{OwnedServerName, RoomId, ServerName};
 
 use super::events::{AppEvent, ConnectionState, diff_rooms};
-use super::models::{RoomCounts, RoomFilter, RoomMembership, RoomSummary, SyncSummary};
+use super::models::{
+    LeaveOutcome, LeavePlan, LeaveRoomResult, PredecessorLeaveOutcome, RoomCounts, RoomFilter,
+    RoomMembership, RoomSummary, SyncSummary,
+};
 use crate::commands::load_profile_session;
 use crate::config::{ProfileLock, ProfilePaths};
 use crate::error::{AppError, Result};
@@ -309,6 +312,166 @@ impl Application {
                     profile: self.profile.name.clone(),
                 })?;
         Ok(JoinOutcome { room, sync_error })
+    }
+
+    /// Checks, from local state only, that `room_id` can be left, and works
+    /// out which other rooms the SDK's leave operation would also leave.
+    ///
+    /// Refuses (without contacting the homeserver) a room that is unknown,
+    /// already left, banned or knocked, and a room whose predecessors would
+    /// also be left unless `include_predecessors` is set.
+    pub async fn leave_plan(&self, room_id: &str, include_predecessors: bool) -> Result<LeavePlan> {
+        let id = rooms::parse_room_id(room_id)?;
+        let plan =
+            rooms::leave_plan(&self.client, &id)
+                .await?
+                .ok_or_else(|| AppError::RoomNotKnown {
+                    room: id.to_string(),
+                    profile: self.profile.name.clone(),
+                })?;
+        tracing::info!(
+            profile = %self.profile.name,
+            room_id = %plan.room_id,
+            previous = %plan.previous,
+            predecessors = plan.predecessors.len(),
+            "leave requested"
+        );
+        let unsupported = |reason| AppError::LeaveUnsupported {
+            room: plan.room_id.clone(),
+            membership: plan.previous.to_string(),
+            reason,
+        };
+        match plan.previous {
+            RoomMembership::Joined | RoomMembership::Invited => {}
+            RoomMembership::Left => {
+                return Err(AppError::RoomAlreadyLeft {
+                    room: plan.room_id.clone(),
+                });
+            }
+            RoomMembership::Banned => {
+                return Err(unsupported(
+                    "A banned user is not in the room, so there is nothing to leave; only a room moderator can lift the ban.",
+                ));
+            }
+            RoomMembership::Knocked => {
+                return Err(unsupported(
+                    "Withdrawing a knock is not supported; only joined rooms and invitations can be left.",
+                ));
+            }
+        }
+
+        let affected: Vec<_> = plan.affected_predecessors().collect();
+        if !affected.is_empty() && !include_predecessors {
+            let rooms = affected
+                .iter()
+                .map(|p| {
+                    format!(
+                        "  {} ({}, {})",
+                        p.room_id,
+                        p.membership,
+                        if p.confirmed_by_tombstone {
+                            "upgrade confirmed by its tombstone"
+                        } else {
+                            "NOT confirmed by a tombstone: only the newer room's creator claims it"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(AppError::PredecessorsWouldBeLeft {
+                room: plan.room_id.clone(),
+                rooms,
+            });
+        }
+        Ok(plan)
+    }
+
+    /// Leaves a joined room or rejects an invitation through the SDK, then
+    /// runs one sync and reads the resulting local state.
+    ///
+    /// Returns `Err` only if the leave operation failed. A failed follow-up
+    /// sync is reported in `LeaveOutcome::sync_error`.
+    pub async fn leave(&mut self, plan: &LeavePlan) -> Result<LeaveOutcome> {
+        let id = rooms::parse_room_id(&plan.room_id)?;
+        let result = match plan.previous {
+            RoomMembership::Invited => LeaveRoomResult::InvitationRejected,
+            _ => LeaveRoomResult::Left,
+        };
+
+        rooms::leave(&self.client, &id).await?;
+        if result == LeaveRoomResult::InvitationRejected {
+            tracing::info!(room_id = %plan.room_id, "invitation rejected");
+        }
+        let retained_before_sync = self.local_membership(&id).await.is_some();
+        tracing::debug!(
+            room_id = %plan.room_id,
+            retained = retained_before_sync,
+            "local state after the leave operation, before syncing"
+        );
+
+        let sync_error = match self.sync_once(false).await {
+            Ok(_) => {
+                tracing::info!(room_id = %plan.room_id, "synchronization after leave succeeded");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "synchronization after leave failed; local state may be stale");
+                Some(e)
+            }
+        };
+
+        let local_membership = self.local_membership(&id).await;
+        tracing::info!(
+            room_id = %plan.room_id,
+            membership = local_membership.as_ref().map_or("not retained".to_owned(), ToString::to_string),
+            "final local membership"
+        );
+        // `Room::leave` marks the room left locally as soon as the server
+        // answers; only a sync can bring the old membership back.
+        if let Some(m) = &local_membership
+            && *m == plan.previous
+        {
+            return Err(AppError::LeaveNotConfirmed {
+                room: plan.room_id.clone(),
+                membership: m.to_string(),
+            });
+        }
+
+        let mut predecessors = Vec::new();
+        for p in plan.affected_predecessors() {
+            let local_membership = match rooms::parse_room_id(&p.room_id) {
+                Ok(pid) => self.local_membership(&pid).await,
+                Err(_) => None,
+            };
+            let outcome = PredecessorLeaveOutcome {
+                room_id: p.room_id.clone(),
+                previous: p.membership.clone(),
+                local_membership,
+            };
+            tracing::info!(
+                room_id = %outcome.room_id,
+                previous = %outcome.previous,
+                left = outcome.succeeded(),
+                "predecessor room processed"
+            );
+            predecessors.push(outcome);
+        }
+
+        Ok(LeaveOutcome {
+            room_id: plan.room_id.clone(),
+            previous: plan.previous.clone(),
+            result,
+            local_membership,
+            forgotten_before_sync: !retained_before_sync,
+            predecessors,
+            sync_error,
+        })
+    }
+
+    async fn local_membership(&self, room_id: &RoomId) -> Option<RoomMembership> {
+        rooms::get(&self.client, room_id)
+            .await
+            .map(|r| r.membership)
     }
 }
 

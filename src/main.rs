@@ -73,5 +73,6 @@ async fn run(cli: Cli) -> Result<()> {
             commands::rooms::show(&profile, room_id).await
         }
         Command::Rooms(RoomsCommand::Join(args)) => commands::rooms::join(&profile, args).await,
+        Command::Rooms(RoomsCommand::Leave(args)) => commands::rooms::leave(&profile, args).await,
     }
 }

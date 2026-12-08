@@ -1,12 +1,12 @@
-//! `matrix-chat rooms list|show|join`
+//! `matrix-chat rooms list|show|join|leave`
 
-use crate::app::models::{RoomFilter, RoomSummary};
+use crate::app::models::{LeaveOutcome, LeaveRoomResult, RoomFilter, RoomMembership, RoomSummary};
 use crate::app::{Access, Application};
-use crate::cli::{RoomStateArg, RoomsJoinArgs, RoomsListArgs};
+use crate::cli::{RoomStateArg, RoomsJoinArgs, RoomsLeaveArgs, RoomsListArgs};
 use crate::config::ProfilePaths;
 use crate::error::Result;
 
-use super::printable;
+use super::{error_chain, printable};
 
 pub async fn list(profile: &ProfilePaths, args: &RoomsListArgs) -> Result<()> {
     let app = Application::open(profile, Access::ReadOnly).await?;
@@ -74,6 +74,97 @@ pub async fn join(profile: &ProfilePaths, args: &RoomsJoinArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+pub async fn leave(profile: &ProfilePaths, args: &RoomsLeaveArgs) -> Result<()> {
+    let mut app = Application::open(profile, Access::Exclusive).await?;
+    let plan = app
+        .leave_plan(&args.room_id, args.include_predecessors)
+        .await?;
+
+    match plan.previous {
+        RoomMembership::Invited => println!("Rejecting invitation..."),
+        _ => println!("Leaving room..."),
+    }
+    for p in plan.affected_predecessors() {
+        println!(
+            "Also leaving predecessor {} ({})",
+            printable(&p.room_id),
+            p.membership
+        );
+    }
+    println!();
+
+    let outcome = app.leave(&plan).await?;
+    print_leave(&outcome, app.profile_name());
+    if let Some(id) = &plan.unknown_predecessor {
+        println!(
+            "\nNote: this room's predecessor {} is not known locally, so it was not left.",
+            printable(id)
+        );
+    }
+    Ok(())
+}
+
+fn print_leave(outcome: &LeaveOutcome, profile: &str) {
+    println!("Room ID:    {}", printable(&outcome.room_id));
+    println!("Previous:   {}", outcome.previous);
+    println!(
+        "Result:     {}",
+        match outcome.result {
+            LeaveRoomResult::Left => "left",
+            LeaveRoomResult::InvitationRejected => "invitation rejected",
+        }
+    );
+    println!(
+        "Local:      {}",
+        match (&outcome.local_membership, outcome.result) {
+            (None, LeaveRoomResult::InvitationRejected) => {
+                "not retained (the SDK forgets rejected invitations)".to_owned()
+            }
+            (None, LeaveRoomResult::Left) => "not retained locally".to_owned(),
+            (Some(m), _) if outcome.forgotten_before_sync => format!(
+                "{m} (the SDK forgot the room, then the follow-up sync recorded the leave again)"
+            ),
+            (Some(m), _) => m.to_string(),
+        }
+    );
+    for p in &outcome.predecessors {
+        println!(
+            "Predecessor {}: {} -> {}",
+            printable(&p.room_id),
+            p.previous,
+            match &p.local_membership {
+                _ if !p.succeeded() => "NOT left (the SDK only logs this failure)".to_owned(),
+                Some(m) => m.to_string(),
+                None => "not retained locally".to_owned(),
+            }
+        );
+    }
+    println!();
+
+    if let Some(e) = &outcome.sync_error {
+        println!("Leave operation: successful");
+        println!("Synchronization: failed");
+        println!();
+        println!("The homeserver accepted the leave operation, but the");
+        println!("local room state could not be refreshed.");
+        println!("Run `matrix-chat --profile {profile} sync once` to refresh it.");
+        eprintln!("warning: {}", error_chain(e));
+        return;
+    }
+    match (outcome.result, &outcome.local_membership) {
+        (LeaveRoomResult::InvitationRejected, _) => {
+            println!("Successfully rejected the invitation.")
+        }
+        (LeaveRoomResult::Left, None) => println!(
+            "Successfully left the room. It is no longer retained locally (the homeserver no longer reports it)."
+        ),
+        (LeaveRoomResult::Left, Some(_)) => println!("Successfully left the room."),
+    }
+    if outcome.predecessors.iter().any(|p| !p.succeeded()) {
+        println!("Some predecessor rooms could not be left; see above.");
+    }
 }
 
 fn print_room(room: &RoomSummary) {

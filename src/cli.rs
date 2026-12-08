@@ -31,7 +31,7 @@ pub enum Command {
     /// Synchronize local state with the homeserver.
     #[command(subcommand)]
     Sync(SyncCommand),
-    /// List, inspect and join rooms.
+    /// List, inspect, join and leave rooms.
     #[command(subcommand)]
     Rooms(RoomsCommand),
 }
@@ -62,6 +62,8 @@ pub enum RoomsCommand {
     },
     /// Join a room by ID or alias, or accept an invitation.
     Join(RoomsJoinArgs),
+    /// Leave a joined room, or reject an invitation.
+    Leave(RoomsLeaveArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -88,6 +90,18 @@ pub struct RoomsJoinArgs {
     /// another server.
     #[arg(long, value_name = "SERVER")]
     pub via: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct RoomsLeaveArgs {
+    /// Room ID, e.g. `!abc:matrix.localhost` or `!abc` (room version 12).
+    /// Aliases are not accepted.
+    pub room_id: String,
+
+    /// Also leave the older rooms this room replaced. The SDK always leaves
+    /// the whole upgrade chain, so without this flag such a room is refused.
+    #[arg(long)]
+    pub include_predecessors: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -174,6 +188,31 @@ mod tests {
         };
         assert_eq!(args.room, "#rust-playground:matrix.localhost");
         assert!(args.via.is_empty());
+
+        // Room IDs are kept exactly as typed, legacy or room version 12.
+        for id in [
+            "!abc:matrix.localhost",
+            "!9M9DRnIiOU0wSJrMXQGvvwl2nMfkZ8KbMt_IrbzEkIg",
+        ] {
+            let cli = Cli::try_parse_from(["matrix-chat", "rooms", "leave", id]).unwrap();
+            let Command::Rooms(RoomsCommand::Leave(args)) = cli.command else {
+                panic!("expected rooms leave");
+            };
+            assert_eq!(args.room_id, id);
+            assert!(!args.include_predecessors);
+        }
+        let cli = Cli::try_parse_from([
+            "matrix-chat",
+            "rooms",
+            "leave",
+            "!abc",
+            "--include-predecessors",
+        ])
+        .unwrap();
+        let Command::Rooms(RoomsCommand::Leave(args)) = cli.command else {
+            panic!("expected rooms leave");
+        };
+        assert!(args.include_predecessors);
     }
 
     #[test]
