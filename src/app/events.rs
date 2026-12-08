@@ -5,24 +5,34 @@
 
 use std::collections::BTreeMap;
 
+use matrix_sdk::ruma::OwnedRoomId;
+use serde::{Deserialize, Serialize};
+
 use super::models::RoomSummary;
+use crate::domain::SyncMode;
 
 /// What this client can tell about its connection. The SDK retries failed
 /// requests internally without reporting each attempt, so `Connecting` covers
 /// both the first request and any retries before a response arrives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// There is no separate "failed" state: a sync that fails for good ends the
+/// loop, which reports `Disconnected` and returns the error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
+    /// Waiting for the first response (or retrying before it).
     Connecting,
+    /// At least one sync response has been processed.
     Connected,
+    /// The sync loop ended with an error.
     Disconnected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppEvent {
-    /// The sync loop started. `resumed` is true when a saved checkpoint is
-    /// used, false for an initial sync.
+    /// The sync loop started, from the saved checkpoint or from scratch.
     SyncStarted {
-        resumed: bool,
+        mode: SyncMode,
     },
     ConnectionStateChanged(ConnectionState),
     RoomAdded(RoomSummary),
@@ -30,7 +40,7 @@ pub enum AppEvent {
         previous: RoomSummary,
         current: RoomSummary,
     },
-    RoomRemoved(String),
+    RoomRemoved(OwnedRoomId),
     /// The loop stopped because shutdown was requested.
     SyncStopped,
 }
@@ -38,8 +48,8 @@ pub enum AppEvent {
 /// Compares two room snapshots (keyed by room ID) and returns the changes,
 /// in room ID order.
 pub fn diff_rooms(
-    previous: &BTreeMap<String, RoomSummary>,
-    current: &BTreeMap<String, RoomSummary>,
+    previous: &BTreeMap<OwnedRoomId, RoomSummary>,
+    current: &BTreeMap<OwnedRoomId, RoomSummary>,
 ) -> Vec<AppEvent> {
     let mut events = Vec::new();
     for (id, room) in current {
@@ -63,16 +73,18 @@ pub fn diff_rooms(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::models::{RoomEncryptionState, RoomMembership};
+    use crate::app::models::{EncryptionState, RoomDisplayName, RoomMembership};
+    use matrix_sdk::ruma::RoomId;
 
-    fn room(id: &str, name: &str, membership: RoomMembership) -> (String, RoomSummary) {
+    fn room(id: &str, name: &str, membership: RoomMembership) -> (OwnedRoomId, RoomSummary) {
+        let room_id = RoomId::parse(id).unwrap();
         (
-            id.to_owned(),
+            room_id.clone(),
             RoomSummary {
-                room_id: id.to_owned(),
-                display_name: name.to_owned(),
+                display_name: RoomDisplayName::new(name.to_owned(), &room_id),
+                room_id,
                 membership,
-                encryption: RoomEncryptionState::Unknown,
+                encryption: EncryptionState::Unknown,
             },
         )
     }
@@ -105,5 +117,32 @@ mod tests {
         ));
         assert!(matches!(&events[1], AppEvent::RoomAdded(r) if r.room_id == "!c:x"));
         assert!(matches!(&events[2], AppEvent::RoomRemoved(id) if id == "!b:x"));
+    }
+
+    #[test]
+    fn room_version_12_ids_are_diffed_like_legacy_ones() {
+        let before: BTreeMap<_, _> = [room("!abc", "A", RoomMembership::Invited)].into();
+        let after: BTreeMap<_, _> = [room("!abc", "A", RoomMembership::Joined)].into();
+        let events = diff_rooms(&before, &after);
+        assert!(matches!(
+            &events[..],
+            [AppEvent::RoomUpdated { current, .. }] if current.room_id == "!abc"
+        ));
+    }
+
+    #[test]
+    fn connection_state_serde() {
+        for (state, s) in [
+            (ConnectionState::Connecting, "connecting"),
+            (ConnectionState::Connected, "connected"),
+            (ConnectionState::Disconnected, "disconnected"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), s);
+            assert_eq!(
+                serde_json::from_value::<ConnectionState>(s.into()).unwrap(),
+                state
+            );
+        }
+        assert!(serde_json::from_value::<ConnectionState>("syncing".into()).is_err());
     }
 }

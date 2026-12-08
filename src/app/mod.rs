@@ -5,4 +5,4 @@ pub mod application;
 pub mod events;
 pub mod models;
 
-pub use application::{Access, Application, JoinOutcome};
+pub use application::{Access, Application, JoinOutcome, Predecessors, SyncStart};

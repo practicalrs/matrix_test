@@ -2,25 +2,30 @@
 
 use crate::app::events::{AppEvent, ConnectionState};
 use crate::app::models::{RoomCounts, RoomSummary};
-use crate::app::{Access, Application};
+use crate::app::{Access, Application, SyncStart};
 use crate::cli::SyncOnceArgs;
 use crate::config::ProfilePaths;
+use crate::domain::SyncMode;
 use crate::error::{AppError, Result};
 
 use super::printable;
 
 pub async fn once(profile: &ProfilePaths, args: &SyncOnceArgs) -> Result<()> {
     let mut app = Application::open(profile, Access::Exclusive).await?;
-    let summary = app.sync_once(args.initial).await?;
+    let start = if args.initial {
+        SyncStart::Initial
+    } else {
+        SyncStart::Checkpoint
+    };
+    let summary = app.sync_once(start).await?;
 
     println!("Profile:    {}", app.profile_name());
     println!("User ID:    {}", app.user_id());
     println!(
         "Sync:       {}",
-        if summary.initial {
-            "initial (no checkpoint used)"
-        } else {
-            "incremental (resumed from saved checkpoint)"
+        match summary.mode {
+            SyncMode::Initial => "initial (no checkpoint used)",
+            SyncMode::Incremental => "incremental (resumed from saved checkpoint)",
         }
     );
     println!(
@@ -52,10 +57,14 @@ pub async fn watch(profile: &ProfilePaths) -> Result<()> {
 
 fn print_event(event: AppEvent) {
     match event {
-        AppEvent::SyncStarted { resumed: true } => {
+        AppEvent::SyncStarted {
+            mode: SyncMode::Incremental,
+        } => {
             println!("Resuming from the saved checkpoint")
         }
-        AppEvent::SyncStarted { resumed: false } => {
+        AppEvent::SyncStarted {
+            mode: SyncMode::Initial,
+        } => {
             println!("No checkpoint saved; running an initial sync")
         }
         AppEvent::ConnectionStateChanged(ConnectionState::Connecting) => {
@@ -79,8 +88,8 @@ fn print_event(event: AppEvent) {
             if previous.display_name != current.display_name {
                 changes.push(format!(
                     "name \"{}\" -> \"{}\"",
-                    printable(&previous.display_name),
-                    printable(&current.display_name)
+                    printable(previous.display_name.as_str()),
+                    printable(current.display_name.as_str())
                 ));
             }
             if previous.encryption != current.encryption {
@@ -89,9 +98,13 @@ fn print_event(event: AppEvent) {
                     previous.encryption, current.encryption
                 ));
             }
-            println!("~ {}: {}", printable(&current.room_id), changes.join(", "));
+            println!(
+                "~ {}: {}",
+                printable(current.room_id.as_str()),
+                changes.join(", ")
+            );
         }
-        AppEvent::RoomRemoved(room_id) => println!("- {}", printable(&room_id)),
+        AppEvent::RoomRemoved(room_id) => println!("- {}", printable(room_id.as_str())),
         AppEvent::SyncStopped => println!("Synchronization stopped"),
     }
 }
@@ -99,8 +112,8 @@ fn print_event(event: AppEvent) {
 fn describe_room(room: &RoomSummary) -> String {
     format!(
         "{} \"{}\" ({}, {})",
-        printable(&room.room_id),
-        printable(&room.display_name),
+        printable(room.room_id.as_str()),
+        printable(room.display_name.as_str()),
         room.membership,
         room.encryption
     )

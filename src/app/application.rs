@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use matrix_sdk::Client;
-use matrix_sdk::ruma::{OwnedServerName, RoomId, ServerName};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName, RoomId, RoomOrAliasId, UserId};
 
 use super::events::{AppEvent, ConnectionState, diff_rooms};
 use super::models::{
@@ -15,6 +15,7 @@ use super::models::{
 };
 use crate::commands::load_profile_session;
 use crate::config::{ProfileLock, ProfilePaths};
+use crate::domain::{ProfileName, SyncMode, SyncToken};
 use crate::error::{AppError, Result};
 use crate::matrix::synchronization::{self, SyncContext};
 use crate::matrix::{MatrixClientFactory, PersistedClientSession, RetryPolicy, rooms};
@@ -36,6 +37,23 @@ pub struct Application {
     session: PersistedClientSession,
     client: Client,
     _lock: Option<ProfileLock>,
+}
+
+/// Where `sync_once` starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncStart {
+    /// From the saved checkpoint, or from scratch if there is none.
+    Checkpoint,
+    /// From scratch, ignoring any saved checkpoint.
+    Initial,
+}
+
+/// Whether `leave_plan` accepts a room whose predecessors would also be
+/// left (the SDK always leaves the whole upgrade chain).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Predecessors {
+    Refuse,
+    Include,
 }
 
 /// Result of `join`.
@@ -67,12 +85,12 @@ impl Application {
         })
     }
 
-    pub fn profile_name(&self) -> &str {
+    pub fn profile_name(&self) -> &ProfileName {
         &self.profile.name
     }
 
-    pub fn user_id(&self) -> String {
-        self.session.matrix_session.meta.user_id.to_string()
+    pub fn user_id(&self) -> &UserId {
+        &self.session.matrix_session.meta.user_id
     }
 
     /// True once at least one sync has completed and been checkpointed.
@@ -87,19 +105,19 @@ impl Application {
     }
 
     /// Runs one sync from the saved checkpoint (or an initial sync if there
-    /// is none, or if `initial` is set) and saves the new checkpoint.
-    pub async fn sync_once(&mut self, initial: bool) -> Result<SyncSummary> {
-        let token = if initial {
-            None
-        } else {
-            self.session
-                .checked_sync_token(&self.profile.session_file)?
+    /// is none, or if `start` is `Initial`) and saves the new checkpoint.
+    pub async fn sync_once(&mut self, start: SyncStart) -> Result<SyncSummary> {
+        let token = match start {
+            SyncStart::Initial => None,
+            SyncStart::Checkpoint => self
+                .session
+                .checked_sync_token(&self.profile.session_file)?,
         };
-        let is_initial = token.is_none();
+        let mode = SyncMode::of(token.as_ref());
         tracing::info!(
             profile = %self.profile.name,
             user_id = %self.session.matrix_session.meta.user_id,
-            mode = if is_initial { "initial" } else { "incremental" },
+            %mode,
             "synchronization started"
         );
 
@@ -113,17 +131,17 @@ impl Application {
             "synchronization completed"
         );
 
-        self.save_checkpoint(response.next_batch)?;
+        self.save_checkpoint(synchronization::next_batch(&response))?;
 
         let local_rooms = RoomCounts::of(&rooms::list(&self.client, RoomFilter::All).await);
         Ok(SyncSummary {
-            initial: is_initial,
+            mode,
             rooms_in_response,
             local_rooms,
         })
     }
 
-    fn save_checkpoint(&mut self, token: String) -> Result<()> {
+    fn save_checkpoint(&mut self, token: SyncToken) -> Result<()> {
         match self
             .session
             .save_sync_token(&self.profile.session_file, token)
@@ -159,31 +177,39 @@ impl Application {
         let token = self
             .session
             .checked_sync_token(&self.profile.session_file)?;
+        let mode = SyncMode::of(token.as_ref());
         tracing::info!(
             profile = %self.profile.name,
             user_id = %self.session.matrix_session.meta.user_id,
-            mode = if token.is_some() { "incremental" } else { "initial" },
+            %mode,
             "synchronization started"
         );
-        emit(AppEvent::SyncStarted {
-            resumed: token.is_some(),
-        });
+        emit(AppEvent::SyncStarted { mode });
         emit(AppEvent::ConnectionStateChanged(
             ConnectionState::Connecting,
         ));
 
+        let rooms = rooms::snapshot(&self.client).await;
+        // Borrow the fields separately: the response handler updates the
+        // session in place while the client and profile are shared.
+        let Self {
+            profile,
+            session,
+            client,
+            ..
+        } = self;
         let state = RefCell::new(WatchState {
-            session: self.session.clone(),
-            rooms: rooms::snapshot(&self.client).await,
-            connected: false,
+            session,
+            rooms,
+            connection: ConnectionState::Connecting,
         });
 
         let outcome = {
-            let client = &self.client;
+            let client = &*client;
             let state = &state;
             let emit = &emit;
-            let session_file = &self.profile.session_file;
-            let profile = self.profile.name.as_str();
+            let session_file = &profile.session_file;
+            let profile_name = &profile.name;
 
             let on_response = move |response: matrix_sdk::sync::SyncResponse| async move {
                 let changed = !response.rooms.is_empty();
@@ -202,15 +228,15 @@ impl Application {
                 let mut st = state.borrow_mut();
                 if let Err(e) = st
                     .session
-                    .save_sync_token(session_file, response.next_batch)
+                    .save_sync_token(session_file, synchronization::next_batch(&response))
                 {
-                    tracing::error!(profile, error = %e, "sync checkpoint could not be saved");
+                    tracing::error!(profile = %profile_name, error = %e, "sync checkpoint could not be saved");
                     return Err(e);
                 }
-                tracing::debug!(profile, "sync checkpoint saved");
+                tracing::debug!(profile = %profile_name, "sync checkpoint saved");
 
-                if !st.connected {
-                    st.connected = true;
+                if st.connection != ConnectionState::Connected {
+                    st.connection = ConnectionState::Connected;
                     emit(AppEvent::ConnectionStateChanged(ConnectionState::Connected));
                 }
                 if let Some(new_rooms) = new_rooms {
@@ -231,7 +257,9 @@ impl Application {
                 Ok(())
             };
 
-            let ctx = self.sync_context();
+            let ctx = SyncContext {
+                profile: profile_name,
+            };
             tokio::select! {
                 result = synchronization::run_loop(client, token, &ctx, on_response) => {
                     match result {
@@ -243,18 +271,16 @@ impl Application {
                 result = shutdown => result.map(|()| true),
             }
         };
-
-        // Keep the in-memory session in step with the last saved checkpoint.
-        self.session = state.into_inner().session;
+        drop(state);
 
         match outcome {
             Ok(_) => {
-                tracing::info!(profile = %self.profile.name, "synchronization stopped");
+                tracing::info!(profile = %profile.name, "synchronization stopped");
                 emit(AppEvent::SyncStopped);
                 Ok(())
             }
             Err(e) => {
-                tracing::warn!(profile = %self.profile.name, error = %e, "synchronization failed");
+                tracing::warn!(profile = %profile.name, error = %e, "synchronization failed");
                 emit(AppEvent::ConnectionStateChanged(
                     ConnectionState::Disconnected,
                 ));
@@ -270,47 +296,38 @@ impl Application {
 
     /// One room from the SDK's local state. For a joined room whose
     /// encryption state is unknown locally, the SDK asks the homeserver.
-    pub async fn room(&self, room_id: &str) -> Result<RoomSummary> {
-        let room_id = rooms::parse_room_id(room_id)?;
-        rooms::get_with_encryption(&self.client, &room_id)
+    pub async fn room(&self, room_id: &RoomId) -> Result<RoomSummary> {
+        rooms::get_with_encryption(&self.client, room_id)
             .await
-            .ok_or_else(|| AppError::RoomNotKnown {
-                room: room_id.to_string(),
-                profile: self.profile.name.clone(),
-            })
+            .ok_or_else(|| self.room_not_known(room_id))
+    }
+
+    fn room_not_known(&self, room_id: &RoomId) -> AppError {
+        AppError::RoomNotKnown {
+            room: room_id.to_owned(),
+            profile: self.profile.name.clone(),
+        }
     }
 
     /// Joins a room by ID or alias (also accepts an invitation), then runs
     /// one sync so the local state reflects the new membership.
-    pub async fn join(&mut self, target: &str, via: &[String]) -> Result<JoinOutcome> {
-        let target = rooms::parse_room_or_alias(target)?;
-        let via = via
-            .iter()
-            .map(|s| {
-                ServerName::parse(s).map_err(|e| AppError::InvalidRoomId {
-                    kind: "server name",
-                    input: s.clone(),
-                    reason: e.to_string(),
-                })
-            })
-            .collect::<Result<Vec<OwnedServerName>>>()?;
+    pub async fn join(
+        &mut self,
+        target: &RoomOrAliasId,
+        via: &[OwnedServerName],
+    ) -> Result<JoinOutcome> {
+        let room_id = rooms::join(&self.client, target, via).await?;
 
-        let room_id = rooms::join(&self.client, &target, &via).await?;
-
-        let sync_error = match self.sync_once(false).await {
+        let sync_error = match self.sync_once(SyncStart::Checkpoint).await {
             Ok(_) => None,
             Err(e) => {
                 tracing::warn!(error = %e, "sync after join failed; local state may be stale");
                 Some(e)
             }
         };
-        let room =
-            rooms::get(&self.client, &room_id)
-                .await
-                .ok_or_else(|| AppError::RoomNotKnown {
-                    room: room_id.to_string(),
-                    profile: self.profile.name.clone(),
-                })?;
+        let room = rooms::get(&self.client, &room_id)
+            .await
+            .ok_or_else(|| self.room_not_known(&room_id))?;
         Ok(JoinOutcome { room, sync_error })
     }
 
@@ -319,16 +336,15 @@ impl Application {
     ///
     /// Refuses (without contacting the homeserver) a room that is unknown,
     /// already left, banned or knocked, and a room whose predecessors would
-    /// also be left unless `include_predecessors` is set.
-    pub async fn leave_plan(&self, room_id: &str, include_predecessors: bool) -> Result<LeavePlan> {
-        let id = rooms::parse_room_id(room_id)?;
-        let plan =
-            rooms::leave_plan(&self.client, &id)
-                .await?
-                .ok_or_else(|| AppError::RoomNotKnown {
-                    room: id.to_string(),
-                    profile: self.profile.name.clone(),
-                })?;
+    /// also be left unless `predecessors` is `Include`.
+    pub async fn leave_plan(
+        &self,
+        room_id: &RoomId,
+        predecessors: Predecessors,
+    ) -> Result<LeavePlan> {
+        let plan = rooms::leave_plan(&self.client, room_id)
+            .await?
+            .ok_or_else(|| self.room_not_known(room_id))?;
         tracing::info!(
             profile = %self.profile.name,
             room_id = %plan.room_id,
@@ -338,7 +354,7 @@ impl Application {
         );
         let unsupported = |reason| AppError::LeaveUnsupported {
             room: plan.room_id.clone(),
-            membership: plan.previous.to_string(),
+            membership: plan.previous,
             reason,
         };
         match plan.previous {
@@ -361,7 +377,7 @@ impl Application {
         }
 
         let affected: Vec<_> = plan.affected_predecessors().collect();
-        if !affected.is_empty() && !include_predecessors {
+        if !affected.is_empty() && predecessors == Predecessors::Refuse {
             let rooms = affected
                 .iter()
                 .map(|p| {
@@ -392,26 +408,23 @@ impl Application {
     /// Returns `Err` only if the leave operation failed. A failed follow-up
     /// sync is reported in `LeaveOutcome::sync_error`.
     pub async fn leave(&mut self, plan: &LeavePlan) -> Result<LeaveOutcome> {
-        let id = rooms::parse_room_id(&plan.room_id)?;
-        let result = match plan.previous {
-            RoomMembership::Invited => LeaveRoomResult::InvitationRejected,
-            _ => LeaveRoomResult::Left,
-        };
+        let id = &plan.room_id;
+        let result = LeaveRoomResult::for_membership(plan.previous);
 
-        rooms::leave(&self.client, &id).await?;
+        rooms::leave(&self.client, id).await?;
         if result == LeaveRoomResult::InvitationRejected {
-            tracing::info!(room_id = %plan.room_id, "invitation rejected");
+            tracing::info!(room_id = %id, "invitation rejected");
         }
-        let retained_before_sync = self.local_membership(&id).await.is_some();
+        let retained_before_sync = self.local_membership(id).await.is_some();
         tracing::debug!(
-            room_id = %plan.room_id,
+            room_id = %id,
             retained = retained_before_sync,
             "local state after the leave operation, before syncing"
         );
 
-        let sync_error = match self.sync_once(false).await {
+        let sync_error = match self.sync_once(SyncStart::Checkpoint).await {
             Ok(_) => {
-                tracing::info!(room_id = %plan.room_id, "synchronization after leave succeeded");
+                tracing::info!(room_id = %id, "synchronization after leave succeeded");
                 None
             }
             Err(e) => {
@@ -420,33 +433,29 @@ impl Application {
             }
         };
 
-        let local_membership = self.local_membership(&id).await;
+        let local_membership = self.local_membership(id).await;
         tracing::info!(
-            room_id = %plan.room_id,
+            room_id = %id,
             membership = local_membership.as_ref().map_or("not retained".to_owned(), ToString::to_string),
             "final local membership"
         );
         // `Room::leave` marks the room left locally as soon as the server
         // answers; only a sync can bring the old membership back.
-        if let Some(m) = &local_membership
-            && *m == plan.previous
+        if let Some(m) = local_membership
+            && m == plan.previous
         {
             return Err(AppError::LeaveNotConfirmed {
-                room: plan.room_id.clone(),
-                membership: m.to_string(),
+                room: id.clone(),
+                membership: m,
             });
         }
 
         let mut predecessors = Vec::new();
         for p in plan.affected_predecessors() {
-            let local_membership = match rooms::parse_room_id(&p.room_id) {
-                Ok(pid) => self.local_membership(&pid).await,
-                Err(_) => None,
-            };
             let outcome = PredecessorLeaveOutcome {
                 room_id: p.room_id.clone(),
-                previous: p.membership.clone(),
-                local_membership,
+                previous: p.membership,
+                local_membership: self.local_membership(&p.room_id).await,
             };
             tracing::info!(
                 room_id = %outcome.room_id,
@@ -458,8 +467,8 @@ impl Application {
         }
 
         Ok(LeaveOutcome {
-            room_id: plan.room_id.clone(),
-            previous: plan.previous.clone(),
+            room_id: id.clone(),
+            previous: plan.previous,
             result,
             local_membership,
             forgotten_before_sync: !retained_before_sync,
@@ -475,10 +484,11 @@ impl Application {
     }
 }
 
-struct WatchState {
-    session: PersistedClientSession,
-    rooms: BTreeMap<String, RoomSummary>,
-    connected: bool,
+struct WatchState<'a> {
+    /// The application's session, updated in place with each checkpoint.
+    session: &'a mut PersistedClientSession,
+    rooms: BTreeMap<OwnedRoomId, RoomSummary>,
+    connection: ConnectionState,
 }
 
 fn log_room_event(event: &AppEvent) {
@@ -507,7 +517,7 @@ fn log_room_event(event: &AppEvent) {
         AppEvent::RoomUpdated { current, .. } => {
             tracing::debug!(room_id = %current.room_id, "room metadata changed");
         }
-        AppEvent::RoomRemoved(room_id) => tracing::info!(room_id, "room removed"),
+        AppEvent::RoomRemoved(room_id) => tracing::info!(room_id = %room_id, "room removed"),
         _ => {}
     }
 }

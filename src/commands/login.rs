@@ -4,10 +4,9 @@ use matrix_sdk::Client;
 
 use crate::cli::LoginArgs;
 use crate::config::{AppPaths, ProfilePaths};
+use crate::domain::{HomeserverUrl, LoginIdentifier, StorePassphrase};
 use crate::error::{AppError, Result};
 use crate::matrix::authentication::{self, login_with_password};
-use crate::matrix::client_factory::parse_homeserver_url;
-use crate::matrix::session::generate_store_passphrase;
 use crate::matrix::{MatrixClientFactory, PersistedClientSession};
 
 pub async fn run(app: &AppPaths, profile: &ProfilePaths, args: &LoginArgs) -> Result<()> {
@@ -34,15 +33,17 @@ pub async fn run(app: &AppPaths, profile: &ProfilePaths, args: &LoginArgs) -> Re
 pub async fn login<F, Fut>(
     app: &AppPaths,
     profile: &ProfilePaths,
-    homeserver: &str,
-    user: &str,
+    homeserver: &HomeserverUrl,
+    user: &LoginIdentifier,
     password: F,
 ) -> Result<PersistedClientSession>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<String>>,
 {
-    let homeserver_url = parse_homeserver_url(homeserver)?;
+    if homeserver.is_insecure_remote() {
+        tracing::warn!(homeserver = %homeserver, "using plain HTTP to a non-local homeserver; credentials are sent unencrypted");
+    }
 
     if profile.session_file.exists() {
         return Err(AppError::AlreadyLoggedIn {
@@ -57,12 +58,12 @@ where
     }
     profile.create_dirs(app)?;
 
-    let passphrase = generate_store_passphrase();
-    let client =
-        match MatrixClientFactory::build(&homeserver_url, &profile.sdk_store, &passphrase).await {
-            Ok(client) => client,
-            Err(e) => return Err(discard(profile, None, e).await),
-        };
+    let passphrase = StorePassphrase::generate();
+    let client = match MatrixClientFactory::build(homeserver, &profile.sdk_store, &passphrase).await
+    {
+        Ok(client) => client,
+        Err(e) => return Err(discard(profile, None, e).await),
+    };
 
     let result = async {
         MatrixClientFactory::check_homeserver(&client).await?;
@@ -76,7 +77,7 @@ where
     };
 
     let persisted = PersistedClientSession::new(
-        homeserver_url,
+        homeserver.clone(),
         profile.sdk_store.clone(),
         passphrase,
         matrix_session,

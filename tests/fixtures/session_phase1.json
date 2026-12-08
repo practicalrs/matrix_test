@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "homeserver_url": "http://localhost:8008/",
+  "sdk_store_path": "/home/user/.local/share/matrix-chat/profiles/alice/sdk-store",
+  "sdk_store_passphrase": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+  "matrix_session": {
+    "user_id": "@alice:matrix.localhost",
+    "device_id": "ALICEDEVIC",
+    "access_token": "syt_fixture_not_a_real_token"
+  }
+}

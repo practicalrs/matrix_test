@@ -8,30 +8,36 @@
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
-use matrix_sdk::config::{SyncSettings, SyncToken};
+use matrix_sdk::config::{self, SyncSettings};
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::sync::SyncResponse;
 use matrix_sdk::{Client, LoopCtrl};
 
 use crate::app::models::RoomCounts;
+use crate::domain::{ProfileName, SyncToken};
 use crate::error::{AppError, Result};
 
 /// Sync settings starting from `token`, or a full initial sync if `None`.
 ///
-/// `None` maps to `SyncToken::NoToken`, not `ReusePrevious`: the
+/// `None` maps to the SDK's `NoToken`, not `ReusePrevious`: the
 /// application's checkpoint is the single source of truth for where to
 /// resume, so a missing checkpoint always means an initial sync.
-fn settings(token: Option<String>) -> SyncSettings {
+fn settings(token: Option<SyncToken>) -> SyncSettings {
     let settings = SyncSettings::new();
     match token {
-        Some(token) => settings.token(SyncToken::Specific(token)),
-        None => settings.token(SyncToken::NoToken),
+        Some(token) => settings.token(config::SyncToken::Specific(token.into_request_value())),
+        None => settings.token(config::SyncToken::NoToken),
     }
+}
+
+/// The `next_batch` token of a processed response.
+pub fn next_batch(response: &SyncResponse) -> SyncToken {
+    SyncToken::from_sync_response(response.next_batch.clone())
 }
 
 /// Context for turning SDK errors into application errors.
 pub struct SyncContext<'a> {
-    pub profile: &'a str,
+    pub profile: &'a ProfileName,
 }
 
 /// Runs one `/sync` request through `Client::sync_once`.
@@ -41,7 +47,7 @@ pub struct SyncContext<'a> {
 /// when nothing has changed.
 pub async fn sync_once(
     client: &Client,
-    token: Option<String>,
+    token: Option<SyncToken>,
     ctx: &SyncContext<'_>,
 ) -> Result<SyncResponse> {
     let used_token = token.is_some();
@@ -73,7 +79,7 @@ pub fn response_room_counts(response: &SyncResponse) -> RoomCounts {
 /// (the SDK documents wrapping the sync in a cancellable task for this).
 pub async fn run_loop<F, Fut>(
     client: &Client,
-    token: Option<String>,
+    token: Option<SyncToken>,
     ctx: &SyncContext<'_>,
     on_response: F,
 ) -> Result<()>
@@ -128,7 +134,7 @@ fn map_sync_error(
     let source = Box::new(Redacted::from_error(&e));
     if is_network_error(&e) {
         return AppError::HomeserverUnreachable {
-            url: client.homeserver().to_string(),
+            url: client.homeserver(),
             source,
         };
     }
@@ -139,7 +145,7 @@ fn map_sync_error(
         // 400 M_UNKNOWN "Invalid stream token".
         Some(ErrorKind::Unknown | ErrorKind::InvalidParam) if used_token && status == Some(400) => {
             AppError::SyncCheckpointRejected {
-                profile: ctx.profile.to_owned(),
+                profile: ctx.profile.clone(),
                 source,
             }
         }

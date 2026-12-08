@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use serde::{Deserialize, Serialize};
 
+use crate::domain::{HomeserverUrl, ProfileName, StorePassphrase, SyncToken};
 use crate::error::{AppError, Result};
 
 pub const SESSION_FORMAT_VERSION: u32 = 1;
@@ -20,18 +21,40 @@ pub const SESSION_FORMAT_VERSION: u32 = 1;
 ///
 /// The metadata file and the SDK store at `sdk_store_path` form one unit:
 /// they are created, kept and removed together.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The on-disk format is unchanged since Phase 1: every typed field
+/// serializes as the JSON string it replaced.
+///
+/// Not `Clone`: it holds the store passphrase and the access token.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedClientSession {
     pub version: u32,
-    pub homeserver_url: String,
+    pub homeserver_url: HomeserverUrl,
     pub sdk_store_path: PathBuf,
-    pub sdk_store_passphrase: String,
+    #[serde(with = "passphrase_serde")]
+    pub sdk_store_passphrase: StorePassphrase,
     pub matrix_session: MatrixSession,
     /// The `next_batch` token of the last sync whose response the SDK
     /// processed successfully. `None` until the first sync. Absent in Phase 1
     /// files, which therefore still load.
     #[serde(default)]
-    pub sync_token: Option<String>,
+    pub sync_token: Option<SyncToken>,
+}
+
+/// The only place the store passphrase is turned into, or read from, a
+/// string for persistence. `StorePassphrase` itself has no serde support.
+mod passphrase_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::domain::StorePassphrase;
+
+    pub fn serialize<S: Serializer>(p: &StorePassphrase, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(p.expose_secret())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<StorePassphrase, D::Error> {
+        String::deserialize(d).map(StorePassphrase::from_persisted)
+    }
 }
 
 /// Redacts the passphrase and tokens.
@@ -41,20 +64,20 @@ impl fmt::Debug for PersistedClientSession {
             .field("version", &self.version)
             .field("homeserver_url", &self.homeserver_url)
             .field("sdk_store_path", &self.sdk_store_path)
-            .field("sdk_store_passphrase", &"<redacted>")
+            .field("sdk_store_passphrase", &self.sdk_store_passphrase)
             .field("user_id", &self.matrix_session.meta.user_id)
             .field("device_id", &self.matrix_session.meta.device_id)
             .field("tokens", &"<redacted>")
-            .field("sync_token", &self.sync_token.as_ref().map(|_| "<present>"))
+            .field("sync_token", &self.sync_token)
             .finish()
     }
 }
 
 impl PersistedClientSession {
     pub fn new(
-        homeserver_url: String,
+        homeserver_url: HomeserverUrl,
         sdk_store_path: PathBuf,
-        sdk_store_passphrase: String,
+        sdk_store_passphrase: StorePassphrase,
         matrix_session: MatrixSession,
     ) -> Self {
         Self {
@@ -71,20 +94,21 @@ impl PersistedClientSession {
     ///
     /// `self` is only changed when the write succeeded, so a failed write
     /// leaves both the file and the in-memory copy at the previous token.
-    pub fn save_sync_token(&mut self, path: &Path, token: String) -> Result<()> {
-        if self.sync_token.as_deref() == Some(token.as_str()) {
+    pub fn save_sync_token(&mut self, path: &Path, token: SyncToken) -> Result<()> {
+        if self.sync_token.as_ref() == Some(&token) {
             return Ok(());
         }
-        validate_sync_token(&token).map_err(|reason| AppError::InvalidSyncCheckpoint {
-            path: path.to_owned(),
-            reason,
-        })?;
-        let mut updated = self.clone();
-        updated.sync_token = Some(token);
-        updated
-            .save(path)
-            .map_err(|e| AppError::CheckpointPersist(Box::new(e)))?;
-        *self = updated;
+        token
+            .check()
+            .map_err(|reason| AppError::InvalidSyncCheckpoint {
+                path: path.to_owned(),
+                reason,
+            })?;
+        let previous = self.sync_token.replace(token);
+        if let Err(e) = self.save(path) {
+            self.sync_token = previous;
+            return Err(AppError::CheckpointPersist(Box::new(e)));
+        }
         Ok(())
     }
 
@@ -112,12 +136,12 @@ impl PersistedClientSession {
     }
 
     /// Reads and validates the metadata file.
-    pub fn load(path: &Path, profile: &str) -> Result<Self> {
+    pub fn load(path: &Path, profile: &ProfileName) -> Result<Self> {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(AppError::SessionMissing {
-                    profile: profile.to_owned(),
+                    profile: profile.clone(),
                     path: path.to_owned(),
                 });
             }
@@ -154,40 +178,20 @@ impl PersistedClientSession {
 
     /// The saved sync checkpoint, validated. `path` is only used in the
     /// error message.
-    pub fn checked_sync_token(&self, path: &Path) -> Result<Option<String>> {
+    pub fn checked_sync_token(&self, path: &Path) -> Result<Option<SyncToken>> {
         match &self.sync_token {
             None => Ok(None),
             Some(token) => {
-                validate_sync_token(token).map_err(|reason| AppError::InvalidSyncCheckpoint {
-                    path: path.to_owned(),
-                    reason,
-                })?;
+                token
+                    .check()
+                    .map_err(|reason| AppError::InvalidSyncCheckpoint {
+                        path: path.to_owned(),
+                        reason,
+                    })?;
                 Ok(Some(token.clone()))
             }
         }
     }
-}
-
-/// Sync tokens are opaque, but a usable one is a non-empty string of
-/// printable ASCII without whitespace (it is sent as a query parameter).
-fn validate_sync_token(token: &str) -> std::result::Result<(), &'static str> {
-    if token.is_empty() {
-        Err("the sync token is empty")
-    } else if token.len() > 4096 {
-        Err("the sync token is too long")
-    } else if !token.chars().all(|c| c.is_ascii_graphic()) {
-        Err("the sync token contains invalid characters")
-    } else {
-        Ok(())
-    }
-}
-
-/// Generates a random store passphrase: 32 bytes from the thread-local
-/// CSPRNG (ChaCha seeded from the OS), hex-encoded.
-pub fn generate_store_passphrase() -> String {
-    let mut bytes = [0u8; 32];
-    rand::fill(&mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn write_private_file(path: &Path, contents: &[u8]) -> Result<()> {
@@ -238,11 +242,19 @@ mod tests {
     use super::*;
     use matrix_sdk::{SessionMeta, SessionTokens, ruma::owned_device_id, ruma::owned_user_id};
 
+    fn profile(name: &str) -> ProfileName {
+        ProfileName::try_from(name).unwrap()
+    }
+
+    fn token(s: &str) -> SyncToken {
+        SyncToken::from_sync_response(s.to_owned())
+    }
+
     fn sample() -> PersistedClientSession {
         PersistedClientSession::new(
-            "http://localhost:8008/".to_owned(),
+            HomeserverUrl::parse("http://localhost:8008/").unwrap(),
             PathBuf::from("/data/profiles/alice/sdk-store"),
-            "s3cret-passphrase".to_owned(),
+            StorePassphrase::from_persisted("s3cret-passphrase".to_owned()),
             MatrixSession {
                 meta: SessionMeta {
                     user_id: owned_user_id!("@alice:matrix.localhost"),
@@ -307,7 +319,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session.json");
         std::fs::write(&path, json).unwrap();
-        let s = PersistedClientSession::load(&path, "bob").unwrap();
+        let s = PersistedClientSession::load(&path, &profile("bob")).unwrap();
         assert_eq!(s.sync_token, None);
     }
 
@@ -318,10 +330,10 @@ mod tests {
         let mut session = sample();
         session.save(&path).unwrap();
         session
-            .save_sync_token(&path, "s72594_4483_1934".to_owned())
+            .save_sync_token(&path, token("s72594_4483_1934"))
             .unwrap();
-        assert_eq!(session.sync_token.as_deref(), Some("s72594_4483_1934"));
-        let loaded = PersistedClientSession::load(&path, "alice").unwrap();
+        assert_eq!(session.sync_token, Some(token("s72594_4483_1934")));
+        let loaded = PersistedClientSession::load(&path, &profile("alice")).unwrap();
         assert_eq!(loaded, session);
     }
 
@@ -330,7 +342,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session.json");
         let mut session = sample();
-        session.sync_token = Some("old_token".to_owned());
+        session.sync_token = Some(token("old_token"));
         session.save(&path).unwrap();
 
         // Make the rename fail: the target becomes a non-empty directory.
@@ -338,10 +350,10 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("keep"), b"x").unwrap();
         let err = session
-            .save_sync_token(&path, "new_token".to_owned())
+            .save_sync_token(&path, token("new_token"))
             .unwrap_err();
         assert!(matches!(err, AppError::CheckpointPersist(_)), "{err:?}");
-        assert_eq!(session.sync_token.as_deref(), Some("old_token"));
+        assert_eq!(session.sync_token, Some(token("old_token")));
     }
 
     #[test]
@@ -350,17 +362,17 @@ mod tests {
         let path = tmp.path().join("session.json");
         for bad in ["", "has space", "line\nbreak"] {
             let mut session = sample();
-            session.sync_token = Some(bad.to_owned());
+            session.sync_token = Some(token(bad));
             session.save(&path).unwrap();
             // The file still loads, but the checkpoint is refused.
-            let loaded = PersistedClientSession::load(&path, "alice").unwrap();
+            let loaded = PersistedClientSession::load(&path, &profile("alice")).unwrap();
             let err = loaded.checked_sync_token(&path).unwrap_err();
             assert!(
                 matches!(err, AppError::InvalidSyncCheckpoint { .. }),
                 "{bad:?}: {err:?}"
             );
             let mut session = sample();
-            assert!(session.save_sync_token(&path, bad.to_owned()).is_err());
+            assert!(session.save_sync_token(&path, token(bad)).is_err());
             assert_eq!(session.sync_token, None);
         }
     }
@@ -368,7 +380,7 @@ mod tests {
     #[test]
     fn debug_output_hides_secrets() {
         let mut session = sample();
-        session.sync_token = Some("s123_secret_batch".to_owned());
+        session.sync_token = Some(token("s123_secret_batch"));
         let out = format!("{session:?}");
         assert!(!out.contains("s123_secret_batch"));
         assert!(!out.contains("s3cret-passphrase"));
@@ -383,7 +395,7 @@ mod tests {
         let session = sample();
         session.save(&path).unwrap();
         assert_eq!(
-            PersistedClientSession::load(&path, "alice").unwrap(),
+            PersistedClientSession::load(&path, &profile("alice")).unwrap(),
             session
         );
         // No temporary files left behind.
@@ -399,7 +411,7 @@ mod tests {
         let session = sample();
         session.save(&path).unwrap();
         assert_eq!(
-            PersistedClientSession::load(&path, "alice").unwrap(),
+            PersistedClientSession::load(&path, &profile("alice")).unwrap(),
             session
         );
     }
@@ -434,8 +446,8 @@ mod tests {
     #[test]
     fn missing_file_is_reported() {
         let tmp = tempfile::tempdir().unwrap();
-        let err =
-            PersistedClientSession::load(&tmp.path().join("session.json"), "alice").unwrap_err();
+        let err = PersistedClientSession::load(&tmp.path().join("session.json"), &profile("alice"))
+            .unwrap_err();
         assert!(matches!(err, AppError::SessionMissing { .. }), "{err:?}");
     }
 
@@ -445,7 +457,7 @@ mod tests {
         let path = tmp.path().join("session.json");
         for contents in [&b"not json"[..], b"{\"version\": 1}", b""] {
             std::fs::write(&path, contents).unwrap();
-            let err = PersistedClientSession::load(&path, "alice").unwrap_err();
+            let err = PersistedClientSession::load(&path, &profile("alice")).unwrap_err();
             assert!(matches!(err, AppError::SessionMalformed { .. }), "{err:?}");
         }
     }
@@ -455,19 +467,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session.json");
         std::fs::write(&path, br#"{"version": 99}"#).unwrap();
-        let err = PersistedClientSession::load(&path, "alice").unwrap_err();
+        let err = PersistedClientSession::load(&path, &profile("alice")).unwrap_err();
         assert!(
             matches!(err, AppError::UnsupportedSessionVersion { found: 99, .. }),
             "{err:?}"
         );
-    }
-
-    #[test]
-    fn passphrases_are_random_and_long() {
-        let a = generate_store_passphrase();
-        let b = generate_store_passphrase();
-        assert_eq!(a.len(), 64);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b);
     }
 }

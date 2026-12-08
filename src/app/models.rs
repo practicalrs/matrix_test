@@ -1,60 +1,13 @@
-//! Application-level room models. They carry no Matrix SDK types, so the
-//! CLI never depends on the SDK directly.
+//! Application-level models: results of application operations. They carry
+//! no Matrix SDK client types, so the CLI never depends on the SDK directly.
+//! Room IDs are Ruma's identifier types.
 
-use std::fmt;
+use matrix_sdk::ruma::OwnedRoomId;
 
-/// What the client knows about one room, taken from the SDK's local state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoomSummary {
-    pub room_id: String,
-    /// The SDK's computed display name, or the room ID if it has none.
-    pub display_name: String,
-    pub membership: RoomMembership,
-    pub encryption: RoomEncryptionState,
-}
-
-/// The user's own membership in a room.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RoomMembership {
-    Joined,
-    Invited,
-    Left,
-    /// The user asked to join and is waiting for approval.
-    Knocked,
-    /// The user is banned from the room.
-    Banned,
-}
-
-impl fmt::Display for RoomMembership {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Joined => f.write_str("joined"),
-            Self::Invited => f.write_str("invited"),
-            Self::Left => f.write_str("left"),
-            Self::Knocked => f.write_str("knocked"),
-            Self::Banned => f.write_str("banned"),
-        }
-    }
-}
-
-/// Encryption state as the SDK knows it. `Unknown` means the SDK has not yet
-/// seen enough room state to decide; it does not mean "not encrypted".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoomEncryptionState {
-    Encrypted,
-    NotEncrypted,
-    Unknown,
-}
-
-impl fmt::Display for RoomEncryptionState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Encrypted => "encrypted",
-            Self::NotEncrypted => "not encrypted",
-            Self::Unknown => "unknown",
-        })
-    }
-}
+use crate::domain::SyncMode;
+pub use crate::domain::room::{
+    EncryptionState, LeaveRoomResult, RoomDisplayName, RoomMembership, RoomSummary,
+};
 
 /// Which rooms to list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -97,8 +50,8 @@ impl RoomCounts {
 /// Result of one `sync once`.
 #[derive(Debug, Clone)]
 pub struct SyncSummary {
-    /// True if no checkpoint was used (a full initial sync).
-    pub initial: bool,
+    /// `Initial` if no checkpoint was used (a full initial sync).
+    pub mode: SyncMode,
     /// Rooms the sync response carried updates for.
     pub rooms_in_response: RoomCounts,
     /// All rooms in local state after the sync.
@@ -109,14 +62,14 @@ pub struct SyncSummary {
 /// is sent to the homeserver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeavePlan {
-    pub room_id: String,
+    pub room_id: OwnedRoomId,
     /// `Joined` or `Invited`: other states are refused before a plan exists.
     pub previous: RoomMembership,
     /// The room's predecessor chain as known locally, nearest first.
     pub predecessors: Vec<PredecessorRoom>,
     /// Set if the chain continues into a room this client does not know.
     /// The SDK stops there and does not leave it.
-    pub unknown_predecessor: Option<String>,
+    pub unknown_predecessor: Option<OwnedRoomId>,
 }
 
 impl LeavePlan {
@@ -129,7 +82,7 @@ impl LeavePlan {
 /// A room named as a predecessor in its successor's `m.room.create` event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PredecessorRoom {
-    pub room_id: String,
+    pub room_id: OwnedRoomId,
     pub membership: RoomMembership,
     /// True if this room's `m.room.tombstone` points at the next room in the
     /// chain, so both rooms agree about the upgrade. False means the link
@@ -147,20 +100,11 @@ impl PredecessorRoom {
     }
 }
 
-/// The application-level result of a successful leave operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeaveRoomResult {
-    /// A joined room was left.
-    Left,
-    /// An invitation was rejected.
-    InvitationRejected,
-}
-
 /// Result of `rooms leave`. The homeserver accepted the leave; everything
 /// else here describes what the client could observe afterwards.
 #[derive(Debug)]
 pub struct LeaveOutcome {
-    pub room_id: String,
+    pub room_id: OwnedRoomId,
     pub previous: RoomMembership,
     pub result: LeaveRoomResult,
     /// The room's membership in local state after the leave and the
@@ -179,7 +123,7 @@ pub struct LeaveOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PredecessorLeaveOutcome {
-    pub room_id: String,
+    pub room_id: OwnedRoomId,
     pub previous: RoomMembership,
     /// `None`: no longer kept locally.
     pub local_membership: Option<RoomMembership>,
@@ -199,10 +143,11 @@ impl PredecessorLeaveOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use matrix_sdk::ruma::{RoomId, room_id};
 
     fn predecessor(id: &str, membership: RoomMembership) -> PredecessorRoom {
         PredecessorRoom {
-            room_id: id.to_owned(),
+            room_id: RoomId::parse(id).unwrap(),
             membership,
             confirmed_by_tombstone: true,
         }
@@ -211,7 +156,7 @@ mod tests {
     #[test]
     fn affected_predecessors_match_what_the_sdk_leaves() {
         let plan = LeavePlan {
-            room_id: "!new".to_owned(),
+            room_id: room_id!("!new").to_owned(),
             previous: RoomMembership::Joined,
             predecessors: vec![
                 predecessor("!a", RoomMembership::Joined),
@@ -232,7 +177,7 @@ mod tests {
     #[test]
     fn predecessor_success_is_judged_from_local_state() {
         let outcome = |local| PredecessorLeaveOutcome {
-            room_id: "!a".to_owned(),
+            room_id: room_id!("!a").to_owned(),
             previous: RoomMembership::Joined,
             local_membership: local,
         };
@@ -245,10 +190,10 @@ mod tests {
     #[test]
     fn banned_and_knocked_are_counted_as_other() {
         let room = |membership| RoomSummary {
-            room_id: "!r".to_owned(),
-            display_name: "r".to_owned(),
+            room_id: room_id!("!r").to_owned(),
+            display_name: RoomDisplayName::fallback(room_id!("!r")),
             membership,
-            encryption: RoomEncryptionState::Unknown,
+            encryption: EncryptionState::Unknown,
         };
         let rooms = [
             room(RoomMembership::Joined),

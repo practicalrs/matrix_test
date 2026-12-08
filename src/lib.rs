@@ -5,5 +5,6 @@ pub mod app;
 pub mod cli;
 pub mod commands;
 pub mod config;
+pub mod domain;
 pub mod error;
 pub mod matrix;

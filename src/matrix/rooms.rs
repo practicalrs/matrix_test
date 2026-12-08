@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::member::MembershipState;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedRoomOrAliasId, OwnedServerName, RoomId, RoomOrAliasId};
-use matrix_sdk::{Client, EncryptionState, Room, RoomDisplayName, RoomState};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName, RoomId, RoomOrAliasId};
+use matrix_sdk::{Client, Room, RoomState};
 
 use crate::app::models::{
-    LeavePlan, PredecessorRoom, RoomEncryptionState, RoomFilter, RoomMembership, RoomSummary,
+    EncryptionState, LeavePlan, PredecessorRoom, RoomDisplayName, RoomFilter, RoomMembership,
+    RoomSummary,
 };
 use crate::error::{AppError, Result};
 
@@ -29,15 +30,16 @@ pub async fn list(client: &Client, filter: RoomFilter) -> Vec<RoomSummary> {
     }
     out.sort_by(|a, b| {
         a.display_name
+            .as_str()
             .to_lowercase()
-            .cmp(&b.display_name.to_lowercase())
+            .cmp(&b.display_name.as_str().to_lowercase())
             .then_with(|| a.room_id.cmp(&b.room_id))
     });
     out
 }
 
 /// All known rooms keyed by room ID, for change detection.
-pub async fn snapshot(client: &Client) -> BTreeMap<String, RoomSummary> {
+pub async fn snapshot(client: &Client) -> BTreeMap<OwnedRoomId, RoomSummary> {
     let mut map = BTreeMap::new();
     for room in client.rooms() {
         let summary = summarize(&room).await;
@@ -60,7 +62,7 @@ pub async fn get(client: &Client, room_id: &RoomId) -> Option<RoomSummary> {
 pub async fn get_with_encryption(client: &Client, room_id: &RoomId) -> Option<RoomSummary> {
     let room = client.get_room(room_id)?;
     let mut summary = summarize(&room).await;
-    if summary.encryption == RoomEncryptionState::Unknown
+    if summary.encryption == EncryptionState::Unknown
         && summary.membership == RoomMembership::Joined
     {
         match room.latest_encryption_state().await {
@@ -75,36 +77,31 @@ pub async fn get_with_encryption(client: &Client, room_id: &RoomId) -> Option<Ro
 
 /// Converts an SDK room into the application model.
 pub async fn summarize(room: &Room) -> RoomSummary {
-    let room_id = room.room_id().to_string();
+    let room_id = room.room_id();
     // `display_name` returns the SDK's cached name, computing it from room
     // state and heroes if needed.
     let display_name = match room.display_name().await {
-        Ok(name) => display_name_or_id(name, &room_id),
+        Ok(name) => display_name(name, room_id),
         Err(e) => {
             tracing::warn!(room_id = %room_id, error = %e, "could not compute room display name");
-            room_id.clone()
+            RoomDisplayName::fallback(room_id)
         }
     };
     RoomSummary {
+        room_id: room_id.to_owned(),
         display_name,
         membership: membership(room.state()),
         encryption: encryption(&room.encryption_state()),
-        room_id,
     }
 }
 
-fn display_name_or_id(name: RoomDisplayName, room_id: &str) -> String {
-    let name = match name {
-        RoomDisplayName::Named(s)
-        | RoomDisplayName::Aliased(s)
-        | RoomDisplayName::Calculated(s)
-        | RoomDisplayName::EmptyWas(s) => s,
-        RoomDisplayName::Empty => String::new(),
-    };
-    if name.trim().is_empty() {
-        room_id.to_owned()
-    } else {
-        name
+fn display_name(name: matrix_sdk::RoomDisplayName, room_id: &RoomId) -> RoomDisplayName {
+    use matrix_sdk::RoomDisplayName as Sdk;
+    match name {
+        Sdk::Named(s) | Sdk::Aliased(s) | Sdk::Calculated(s) | Sdk::EmptyWas(s) => {
+            RoomDisplayName::new(s, room_id)
+        }
+        Sdk::Empty => RoomDisplayName::fallback(room_id),
     }
 }
 
@@ -139,33 +136,15 @@ async fn own_membership(client: &Client, room: &Room) -> RoomMembership {
     }
 }
 
-fn encryption(state: &EncryptionState) -> RoomEncryptionState {
+fn encryption(state: &matrix_sdk::EncryptionState) -> EncryptionState {
     // `is_encrypted` also covers the SDK's optional state-encryption variant.
     if state.is_encrypted() {
-        RoomEncryptionState::Encrypted
-    } else if matches!(state, EncryptionState::NotEncrypted) {
-        RoomEncryptionState::NotEncrypted
+        EncryptionState::Encrypted
+    } else if matches!(state, matrix_sdk::EncryptionState::NotEncrypted) {
+        EncryptionState::NotEncrypted
     } else {
-        RoomEncryptionState::Unknown
+        EncryptionState::Unknown
     }
-}
-
-/// Parses `!room:server`.
-pub fn parse_room_id(input: &str) -> Result<OwnedRoomId> {
-    RoomId::parse(input).map_err(|e| AppError::InvalidRoomId {
-        kind: "ID",
-        input: input.to_owned(),
-        reason: e.to_string(),
-    })
-}
-
-/// Parses `!room:server` or `#alias:server`.
-pub fn parse_room_or_alias(input: &str) -> Result<OwnedRoomOrAliasId> {
-    RoomOrAliasId::parse(input).map_err(|e| AppError::InvalidRoomId {
-        kind: "ID or alias",
-        input: input.to_owned(),
-        reason: e.to_string(),
-    })
 }
 
 /// Joins a room by ID or alias (this also accepts a pending invitation) and
@@ -179,13 +158,13 @@ pub async fn join(
     let room = client
         .join_room_by_id_or_alias(target, via)
         .await
-        .map_err(|e| map_join_error(e, target, client.homeserver().as_str()))?;
+        .map_err(|e| map_join_error(e, target, client.homeserver()))?;
     tracing::info!(room_id = %room.room_id(), "room joined");
     Ok(room.room_id().to_owned())
 }
 
-fn map_join_error(e: matrix_sdk::Error, target: &RoomOrAliasId, homeserver: &str) -> AppError {
-    let room = target.to_string();
+fn map_join_error(e: matrix_sdk::Error, target: &RoomOrAliasId, homeserver: url::Url) -> AppError {
+    let room = target.to_owned();
     let message = e
         .as_client_api_error()
         .map(|api| api.to_string())
@@ -206,7 +185,7 @@ fn map_join_error(e: matrix_sdk::Error, target: &RoomOrAliasId, homeserver: &str
         },
         Some(ErrorKind::UnknownToken { .. }) => AppError::SessionRejected(Box::new(e)),
         _ if super::synchronization::is_network_error(&e) => AppError::HomeserverUnreachable {
-            url: homeserver.to_owned(),
+            url: homeserver,
             source: Box::new(e),
         },
         _ => AppError::Join {
@@ -234,16 +213,16 @@ pub async fn leave_plan(client: &Client, room_id: &RoomId) -> Result<Option<Leav
     while let Some(predecessor) = current.predecessor_room() {
         if !seen.insert(predecessor.room_id.clone()) {
             return Err(AppError::PredecessorCycle {
-                room: room_id.to_string(),
-                cycle_at: predecessor.room_id.to_string(),
+                room: room_id.to_owned(),
+                cycle_at: predecessor.room_id,
             });
         }
         let Some(previous) = client.get_room(&predecessor.room_id) else {
-            unknown_predecessor = Some(predecessor.room_id.to_string());
+            unknown_predecessor = Some(predecessor.room_id);
             break;
         };
         predecessors.push(PredecessorRoom {
-            room_id: previous.room_id().to_string(),
+            room_id: previous.room_id().to_owned(),
             membership: membership(previous.state()),
             confirmed_by_tombstone: previous
                 .successor_room()
@@ -252,7 +231,7 @@ pub async fn leave_plan(client: &Client, room_id: &RoomId) -> Result<Option<Leav
         current = previous;
     }
     Ok(Some(LeavePlan {
-        room_id: room_id.to_string(),
+        room_id: room_id.to_owned(),
         previous: own_membership(client, &room).await,
         predecessors,
         unknown_predecessor,
@@ -266,14 +245,14 @@ pub async fn leave_plan(client: &Client, room_id: &RoomId) -> Result<Option<Leav
 /// predecessor rooms, and treats an `M_FORBIDDEN` answer as "already left".
 pub async fn leave(client: &Client, room_id: &RoomId) -> Result<()> {
     let room = client.get_room(room_id).ok_or_else(|| AppError::Leave {
-        room: room_id.to_string(),
+        room: room_id.to_owned(),
         source: "the room disappeared from local state".into(),
     })?;
     let state = room.state();
     if !matches!(state, RoomState::Joined | RoomState::Invited) {
         return Err(AppError::LeaveUnsupported {
-            room: room_id.to_string(),
-            membership: membership(state).to_string(),
+            room: room_id.to_owned(),
+            membership: membership(state),
             reason: "Only joined rooms and invitations can be left.",
         });
     }
@@ -285,18 +264,18 @@ pub async fn leave(client: &Client, room_id: &RoomId) -> Result<()> {
         }
         Err(e) => {
             tracing::warn!(room_id = %room_id, error = %e, "leave operation failed");
-            Err(map_leave_error(e, room_id, client.homeserver().as_str()))
+            Err(map_leave_error(e, room_id, client.homeserver()))
         }
     }
 }
 
-fn map_leave_error(e: matrix_sdk::Error, room_id: &RoomId, homeserver: &str) -> AppError {
-    let room = room_id.to_string();
+fn map_leave_error(e: matrix_sdk::Error, room_id: &RoomId, homeserver: url::Url) -> AppError {
+    let room = room_id.to_owned();
     match e.client_api_error_kind() {
         Some(ErrorKind::UnknownToken { .. }) => AppError::SessionRejected(Box::new(e)),
         Some(ErrorKind::LimitExceeded(_)) => AppError::RateLimited(Box::new(e)),
         _ if super::synchronization::is_network_error(&e) => AppError::HomeserverUnreachable {
-            url: homeserver.to_owned(),
+            url: homeserver,
             source: Box::new(e),
         },
         _ => match e {
@@ -312,38 +291,30 @@ fn map_leave_error(e: matrix_sdk::Error, room_id: &RoomId, homeserver: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use matrix_sdk::RoomDisplayName as Sdk;
+    use matrix_sdk::ruma::room_id;
 
     #[test]
     fn display_name_falls_back_to_room_id() {
-        assert_eq!(display_name_or_id(RoomDisplayName::Empty, "!r:x"), "!r:x");
-        assert_eq!(
-            display_name_or_id(RoomDisplayName::Named("  ".to_owned()), "!r:x"),
-            "!r:x"
-        );
-        assert_eq!(
-            display_name_or_id(RoomDisplayName::Named("Lobby".to_owned()), "!r:x"),
-            "Lobby"
-        );
-        assert_eq!(
-            display_name_or_id(RoomDisplayName::EmptyWas("Bob".to_owned()), "!r:x"),
-            "Bob"
-        );
+        let id = room_id!("!r:x");
+        let name = |n| display_name(n, id).as_str().to_owned();
+        assert_eq!(name(Sdk::Empty), "!r:x");
+        assert_eq!(name(Sdk::Named("  ".to_owned())), "!r:x");
+        assert_eq!(name(Sdk::Named("Lobby".to_owned())), "Lobby");
+        assert_eq!(name(Sdk::EmptyWas("Bob".to_owned())), "Bob");
+        let v12 = room_id!("!9M9DRnIiOU0wSJrMXQGvvwl2nMfkZ8KbMt_IrbzEkIg");
+        assert_eq!(display_name(Sdk::Empty, v12).as_str(), v12.as_str());
     }
 
     #[test]
     fn unknown_encryption_is_not_treated_as_unencrypted() {
+        use matrix_sdk::EncryptionState as Sdk;
+        assert_eq!(encryption(&Sdk::Unknown), EncryptionState::Unknown);
         assert_eq!(
-            encryption(&EncryptionState::Unknown),
-            RoomEncryptionState::Unknown
+            encryption(&Sdk::NotEncrypted),
+            EncryptionState::NotEncrypted
         );
-        assert_eq!(
-            encryption(&EncryptionState::NotEncrypted),
-            RoomEncryptionState::NotEncrypted
-        );
-        assert_eq!(
-            encryption(&EncryptionState::Encrypted),
-            RoomEncryptionState::Encrypted
-        );
+        assert_eq!(encryption(&Sdk::Encrypted), EncryptionState::Encrypted);
     }
 
     #[test]
@@ -355,28 +326,41 @@ mod tests {
         assert_eq!(membership(RoomState::Knocked), RoomMembership::Knocked);
     }
 
-    #[test]
-    fn parses_room_ids_and_aliases() {
-        assert!(parse_room_id("!abc:matrix.localhost").is_ok());
-        assert!(parse_room_or_alias("!abc:matrix.localhost").is_ok());
-        assert!(parse_room_or_alias("#rust-playground:matrix.localhost").is_ok());
-        for bad in ["", "abc", "#nocolon", "@alice:matrix.localhost"] {
-            assert!(
-                matches!(
-                    parse_room_or_alias(bad),
-                    Err(AppError::InvalidRoomId { .. })
-                ),
-                "accepted {bad:?}"
-            );
-        }
-        assert!(parse_room_id("#alias:matrix.localhost").is_err());
+    /// A client with an in-memory store and no session; it never contacts
+    /// the homeserver in these tests.
+    async fn offline_client() -> Client {
+        Client::builder()
+            .homeserver_url("http://localhost:9")
+            .build()
+            .await
+            .unwrap()
+    }
 
-        // Room version 12 IDs have no server part; both forms are kept as is.
-        for id in [
-            "!9M9DRnIiOU0wSJrMXQGvvwl2nMfkZ8KbMt_IrbzEkIg",
-            "!opaque_id:matrix.localhost",
-        ] {
-            assert_eq!(parse_room_id(id).unwrap().as_str(), id);
+    const IDS: [&str; 2] = [
+        "!opaque_id:matrix.localhost",
+        "!9M9DRnIiOU0wSJrMXQGvvwl2nMfkZ8KbMt_IrbzEkIg",
+    ];
+
+    #[tokio::test]
+    async fn room_lookup_accepts_legacy_and_v12_ids() {
+        let client = offline_client().await;
+        for raw in IDS {
+            let id = RoomId::parse(raw).unwrap();
+            assert!(get(&client, &id).await.is_none());
+            assert!(get_with_encryption(&client, &id).await.is_none());
+            assert!(leave_plan(&client, &id).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn leave_reports_the_typed_room_id_unchanged() {
+        let client = offline_client().await;
+        for raw in IDS {
+            let id = RoomId::parse(raw).unwrap();
+            match leave(&client, &id).await {
+                Err(AppError::Leave { room, .. }) => assert_eq!(room, id),
+                other => panic!("unexpected {other:?}"),
+            }
         }
     }
 }

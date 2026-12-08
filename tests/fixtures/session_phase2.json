@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "homeserver_url": "http://localhost:8008/",
+  "sdk_store_path": "/home/user/.local/share/matrix-chat/profiles/bob/sdk-store",
+  "sdk_store_passphrase": "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+  "matrix_session": {
+    "user_id": "@bob:matrix.localhost",
+    "device_id": "BOBDEVICEX",
+    "access_token": "syt_fixture_not_a_real_token"
+  },
+  "sync_token": "s72594_4483_1934_25_3_1_7_812_0_1"
+}

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "homeserver_url": "https://example.org/matrix/",
+  "sdk_store_path": "/srv/matrix-chat/profiles/carol_2/sdk-store",
+  "sdk_store_passphrase": "fixture-passphrase",
+  "matrix_session": {
+    "user_id": "@carol:example.org",
+    "device_id": "CAROLDEV",
+    "access_token": "syt_fixture_not_a_real_token",
+    "refresh_token": "syr_fixture_not_a_real_token"
+  },
+  "sync_token": null
+}

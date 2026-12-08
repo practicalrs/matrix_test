@@ -61,7 +61,7 @@ impl std::io::Write for RedactingStderr {
 
 async fn run(cli: Cli) -> Result<()> {
     let app = AppPaths::resolve(cli.data_dir)?;
-    let profile = app.profile(&cli.profile)?;
+    let profile = app.profile(&cli.profile);
     match &cli.command {
         Command::Login(args) => commands::login::run(&app, &profile, args).await,
         Command::Whoami => commands::whoami::run(&profile).await,

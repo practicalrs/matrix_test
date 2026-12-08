@@ -1,9 +1,12 @@
 //! `matrix-chat rooms list|show|join|leave`
 
+use matrix_sdk::ruma::RoomId;
+
 use crate::app::models::{LeaveOutcome, LeaveRoomResult, RoomFilter, RoomMembership, RoomSummary};
-use crate::app::{Access, Application};
+use crate::app::{Access, Application, Predecessors};
 use crate::cli::{RoomStateArg, RoomsJoinArgs, RoomsLeaveArgs, RoomsListArgs};
 use crate::config::ProfilePaths;
+use crate::domain::ProfileName;
 use crate::error::Result;
 
 use super::{error_chain, printable};
@@ -36,7 +39,7 @@ pub async fn list(profile: &ProfilePaths, args: &RoomsListArgs) -> Result<()> {
 
     let id_width = rooms
         .iter()
-        .map(|r| printable(&r.room_id).chars().count())
+        .map(|r| printable(r.room_id.as_str()).chars().count())
         .max()
         .unwrap_or(0);
     println!(
@@ -48,14 +51,14 @@ pub async fn list(profile: &ProfilePaths, args: &RoomsListArgs) -> Result<()> {
             "{:<8}  {:<13}  {:<id_width$}  {}",
             room.membership.to_string(),
             room.encryption.to_string(),
-            printable(&room.room_id),
-            printable(&room.display_name)
+            printable(room.room_id.as_str()),
+            printable(room.display_name.as_str())
         );
     }
     Ok(())
 }
 
-pub async fn show(profile: &ProfilePaths, room_id: &str) -> Result<()> {
+pub async fn show(profile: &ProfilePaths, room_id: &RoomId) -> Result<()> {
     let app = Application::open(profile, Access::ReadOnly).await?;
     let room = app.room(room_id).await?;
     print_room(&room);
@@ -65,7 +68,7 @@ pub async fn show(profile: &ProfilePaths, room_id: &str) -> Result<()> {
 pub async fn join(profile: &ProfilePaths, args: &RoomsJoinArgs) -> Result<()> {
     let mut app = Application::open(profile, Access::Exclusive).await?;
     let outcome = app.join(&args.room, &args.via).await?;
-    println!("Joined {}", printable(&args.room));
+    println!("Joined {}", printable(args.room.as_str()));
     print_room(&outcome.room);
     if let Some(e) = outcome.sync_error {
         eprintln!(
@@ -78,9 +81,12 @@ pub async fn join(profile: &ProfilePaths, args: &RoomsJoinArgs) -> Result<()> {
 
 pub async fn leave(profile: &ProfilePaths, args: &RoomsLeaveArgs) -> Result<()> {
     let mut app = Application::open(profile, Access::Exclusive).await?;
-    let plan = app
-        .leave_plan(&args.room_id, args.include_predecessors)
-        .await?;
+    let predecessors = if args.include_predecessors {
+        Predecessors::Include
+    } else {
+        Predecessors::Refuse
+    };
+    let plan = app.leave_plan(&args.room_id, predecessors).await?;
 
     match plan.previous {
         RoomMembership::Invited => println!("Rejecting invitation..."),
@@ -89,7 +95,7 @@ pub async fn leave(profile: &ProfilePaths, args: &RoomsLeaveArgs) -> Result<()> 
     for p in plan.affected_predecessors() {
         println!(
             "Also leaving predecessor {} ({})",
-            printable(&p.room_id),
+            printable(p.room_id.as_str()),
             p.membership
         );
     }
@@ -100,22 +106,16 @@ pub async fn leave(profile: &ProfilePaths, args: &RoomsLeaveArgs) -> Result<()> 
     if let Some(id) = &plan.unknown_predecessor {
         println!(
             "\nNote: this room's predecessor {} is not known locally, so it was not left.",
-            printable(id)
+            printable(id.as_str())
         );
     }
     Ok(())
 }
 
-fn print_leave(outcome: &LeaveOutcome, profile: &str) {
-    println!("Room ID:    {}", printable(&outcome.room_id));
+fn print_leave(outcome: &LeaveOutcome, profile: &ProfileName) {
+    println!("Room ID:    {}", printable(outcome.room_id.as_str()));
     println!("Previous:   {}", outcome.previous);
-    println!(
-        "Result:     {}",
-        match outcome.result {
-            LeaveRoomResult::Left => "left",
-            LeaveRoomResult::InvitationRejected => "invitation rejected",
-        }
-    );
+    println!("Result:     {}", outcome.result);
     println!(
         "Local:      {}",
         match (&outcome.local_membership, outcome.result) {
@@ -132,7 +132,7 @@ fn print_leave(outcome: &LeaveOutcome, profile: &str) {
     for p in &outcome.predecessors {
         println!(
             "Predecessor {}: {} -> {}",
-            printable(&p.room_id),
+            printable(p.room_id.as_str()),
             p.previous,
             match &p.local_membership {
                 _ if !p.succeeded() => "NOT left (the SDK only logs this failure)".to_owned(),
@@ -168,8 +168,8 @@ fn print_leave(outcome: &LeaveOutcome, profile: &str) {
 }
 
 fn print_room(room: &RoomSummary) {
-    println!("Room ID:    {}", printable(&room.room_id));
-    println!("Name:       {}", printable(&room.display_name));
+    println!("Room ID:    {}", printable(room.room_id.as_str()));
+    println!("Name:       {}", printable(room.display_name.as_str()));
     println!("Membership: {}", room.membership);
     println!("Encryption: {}", room.encryption);
 }

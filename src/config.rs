@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 
+use crate::domain::ProfileName;
 use crate::error::{AppError, Result};
 
 const APP_NAME: &str = "matrix-chat";
@@ -52,25 +53,24 @@ impl AppPaths {
         self.root.join(PROFILES_DIR)
     }
 
-    /// Paths for one profile. The name is validated so it cannot escape the
-    /// profiles directory.
-    pub fn profile(&self, name: &str) -> Result<ProfilePaths> {
-        validate_profile_name(name)?;
-        let dir = self.profiles_dir().join(name);
-        Ok(ProfilePaths {
-            name: name.to_owned(),
+    /// Paths for one profile. `ProfileName` is validated on construction,
+    /// so the result always lies inside the profiles directory.
+    pub fn profile(&self, name: &ProfileName) -> ProfilePaths {
+        let dir = self.profiles_dir().join(name.as_str());
+        ProfilePaths {
+            name: name.clone(),
             session_file: dir.join(SESSION_FILE),
             sdk_store: dir.join(SDK_STORE_DIR),
             lock_file: dir.join(LOCK_FILE),
             dir,
-        })
+        }
     }
 }
 
 /// Filesystem locations belonging to a single profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfilePaths {
-    pub name: String,
+    pub name: ProfileName,
     pub dir: PathBuf,
     pub session_file: PathBuf,
     pub sdk_store: PathBuf,
@@ -122,19 +122,6 @@ impl ProfileLock {
     }
 }
 
-fn validate_profile_name(name: &str) -> Result<()> {
-    let valid = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if valid {
-        Ok(())
-    } else {
-        Err(AppError::InvalidProfileName(name.to_owned()))
-    }
-}
-
 /// Creates `dir` if needed and restricts it to the owner (0700 on Unix).
 pub fn create_private_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -157,10 +144,14 @@ pub fn create_private_dir(dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn name(s: &str) -> ProfileName {
+        ProfileName::try_from(s).unwrap()
+    }
+
     #[test]
     fn profile_paths_follow_layout() {
         let app = AppPaths::new("/data/matrix-chat");
-        let p = app.profile("alice").unwrap();
+        let p = app.profile(&name("alice"));
         assert_eq!(p.dir, Path::new("/data/matrix-chat/profiles/alice"));
         assert_eq!(
             p.session_file,
@@ -175,8 +166,8 @@ mod tests {
     #[test]
     fn profiles_are_isolated() {
         let app = AppPaths::new("/data");
-        let alice = app.profile("alice").unwrap();
-        let bob = app.profile("bob").unwrap();
+        let alice = app.profile(&name("alice"));
+        let bob = app.profile(&name("bob"));
         assert_ne!(alice.dir, bob.dir);
         assert_ne!(alice.session_file, bob.session_file);
         assert_ne!(alice.sdk_store, bob.sdk_store);
@@ -185,30 +176,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsafe_profile_names() {
+    fn profile_dir_stays_inside_profiles_dir() {
         let app = AppPaths::new("/data");
-        for bad in [
-            "",
-            "..",
-            "../bob",
-            "a/b",
-            "alice bob",
-            "ali\0ce",
-            &"x".repeat(65),
-        ] {
-            assert!(
-                matches!(app.profile(bad), Err(AppError::InvalidProfileName(_))),
-                "accepted {bad:?}"
-            );
+        for good in ["alice", "alice-dev_2", "x"] {
+            let p = app.profile(&name(good));
+            assert_eq!(p.dir.parent(), Some(app.profiles_dir().as_path()));
         }
-        assert!(app.profile("alice-dev_2").is_ok());
     }
 
     #[test]
     fn profile_lock_is_exclusive() {
         let tmp = tempfile::tempdir().unwrap();
         let app = AppPaths::new(tmp.path());
-        let p = app.profile("alice").unwrap();
+        let p = app.profile(&name("alice"));
         p.create_dirs(&app).unwrap();
         let lock = ProfileLock::acquire(&p).unwrap();
         assert!(matches!(
@@ -216,7 +196,7 @@ mod tests {
             Err(AppError::ProfileLocked { .. })
         ));
         // Another profile is unaffected.
-        let bob = app.profile("bob").unwrap();
+        let bob = app.profile(&name("bob"));
         bob.create_dirs(&app).unwrap();
         let _bob_lock = ProfileLock::acquire(&bob).unwrap();
         drop(lock);
@@ -229,7 +209,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let app = AppPaths::new(tmp.path().join("root"));
-        let p = app.profile("alice").unwrap();
+        let p = app.profile(&name("alice"));
         p.create_dirs(&app).unwrap();
         for dir in [app.root(), &app.profiles_dir(), &p.dir, &p.sdk_store] {
             let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;

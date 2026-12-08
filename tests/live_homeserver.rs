@@ -10,12 +10,13 @@
 
 use matrix_chat::commands::{login, logout};
 use matrix_chat::config::AppPaths;
+use matrix_chat::domain::{HomeserverUrl, LoginIdentifier, ProfileName};
 use matrix_chat::error::AppError;
 use matrix_chat::matrix::{MatrixClientFactory, PersistedClientSession};
 
 struct Env {
-    homeserver: String,
-    username: String,
+    homeserver: HomeserverUrl,
+    username: LoginIdentifier,
     password: String,
 }
 
@@ -27,8 +28,8 @@ fn env() -> Option<Env> {
         get("MATRIX_PASSWORD"),
     ) {
         (Some(homeserver), Some(username), Some(password)) => Some(Env {
-            homeserver,
-            username,
+            homeserver: homeserver.parse().expect("MATRIX_HOMESERVER"),
+            username: username.parse().expect("MATRIX_USERNAME"),
             password,
         }),
         _ => {
@@ -45,7 +46,8 @@ async fn login_restore_logout() {
     let Some(env) = env() else { return };
     let tmp = tempfile::tempdir().unwrap();
     let app = AppPaths::new(tmp.path());
-    let profile = app.profile("it").unwrap();
+    let name = ProfileName::try_from("it").unwrap();
+    let profile = app.profile(&name);
 
     let password = env.password.clone();
     let persisted = login::login(&app, &profile, &env.homeserver, &env.username, || async {
@@ -57,7 +59,7 @@ async fn login_restore_logout() {
     assert!(profile.sdk_store.is_dir());
 
     // Simulate a restart: read everything back from disk into a new client.
-    let loaded = PersistedClientSession::load(&profile.session_file, "it").unwrap();
+    let loaded = PersistedClientSession::load(&profile.session_file, &name).unwrap();
     assert_eq!(loaded, persisted);
     let client = MatrixClientFactory::restore(&loaded)
         .await
@@ -80,7 +82,7 @@ async fn wrong_password_leaves_no_session() {
     let Some(env) = env() else { return };
     let tmp = tempfile::tempdir().unwrap();
     let app = AppPaths::new(tmp.path());
-    let profile = app.profile("bad").unwrap();
+    let profile = app.profile(&ProfileName::try_from("bad").unwrap());
 
     let err = login::login(&app, &profile, &env.homeserver, &env.username, || async {
         Ok("definitely-not-the-password".to_owned())

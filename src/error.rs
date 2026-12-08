@@ -6,7 +6,11 @@
 
 use std::path::PathBuf;
 
+use matrix_sdk::ruma::{OwnedRoomId, OwnedRoomOrAliasId, OwnedUserId};
 use thiserror::Error;
+use url::Url;
+
+use crate::domain::{HomeserverUrl, ProfileName, RoomMembership, SyncTokenError};
 
 pub type Result<T, E = AppError> = std::result::Result<T, E>;
 
@@ -14,18 +18,19 @@ type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 #[derive(Debug, Error)]
 pub enum AppError {
-    #[error("invalid profile name `{0}`: use 1-64 characters from a-z, A-Z, 0-9, `-` and `_`")]
-    InvalidProfileName(String),
-
     #[error("could not determine an application data directory for this platform; pass --data-dir")]
     DataDirUnavailable,
 
-    #[error("invalid homeserver URL `{url}`: {reason}")]
-    InvalidHomeserverUrl { url: String, reason: String },
+    #[error("the SDK rejected homeserver URL {url}")]
+    HomeserverUrlRejected {
+        url: HomeserverUrl,
+        #[source]
+        source: BoxError,
+    },
 
     #[error("homeserver {url} is unreachable; check that it is running and the URL is correct")]
     HomeserverUnreachable {
-        url: String,
+        url: Url,
         #[source]
         source: BoxError,
     },
@@ -40,18 +45,18 @@ pub enum AppError {
         "profile `{profile}` does not exist (looked in {}); run `matrix-chat --profile {profile} login` first",
         path.display()
     )]
-    ProfileNotFound { profile: String, path: PathBuf },
+    ProfileNotFound { profile: ProfileName, path: PathBuf },
 
     #[error(
         "profile `{profile}` has no saved session ({} is missing); run `matrix-chat --profile {profile} login`",
         path.display()
     )]
-    SessionMissing { profile: String, path: PathBuf },
+    SessionMissing { profile: ProfileName, path: PathBuf },
 
     #[error(
         "profile `{profile}` is already logged in; run `matrix-chat --profile {profile} logout` first"
     )]
-    AlreadyLoggedIn { profile: String },
+    AlreadyLoggedIn { profile: ProfileName },
 
     #[error("session metadata in {} is malformed; the profile must be logged in again", path.display())]
     SessionMalformed {
@@ -80,8 +85,14 @@ pub enum AppError {
     #[error("could not restore the Matrix session")]
     SessionRestore(#[source] BoxError),
 
-    #[error("restored session belongs to {actual}, but the profile was saved for {expected}")]
-    SessionMismatch { expected: String, actual: String },
+    #[error(
+        "restored session belongs to {}, but the profile was saved for {expected}",
+        .actual.as_ref().map_or("<none>", |u| u.as_str())
+    )]
+    SessionMismatch {
+        expected: OwnedUserId,
+        actual: Option<OwnedUserId>,
+    },
 
     #[error(
         "logout failed; local session data was kept in {}. Retry when the homeserver is reachable",
@@ -119,19 +130,22 @@ pub enum AppError {
         "profile `{profile}` is in use by another matrix-chat process (lock: {}); only one process per profile is supported",
         path.display()
     )]
-    ProfileLocked { profile: String, path: PathBuf },
+    ProfileLocked { profile: ProfileName, path: PathBuf },
 
     #[error(
         "the saved sync checkpoint in {} is invalid ({reason}); run `sync once --initial` to start over",
         path.display()
     )]
-    InvalidSyncCheckpoint { path: PathBuf, reason: &'static str },
+    InvalidSyncCheckpoint {
+        path: PathBuf,
+        reason: SyncTokenError,
+    },
 
     #[error(
         "the homeserver rejected the saved sync checkpoint; run `matrix-chat --profile {profile} sync once --initial` to start over"
     )]
     SyncCheckpointRejected {
-        profile: String,
+        profile: ProfileName,
         #[source]
         source: BoxError,
     },
@@ -148,21 +162,17 @@ pub enum AppError {
     #[error("could not read the SDK's local state")]
     LocalState(#[source] BoxError),
 
-    #[error("invalid room {kind} `{input}`: {reason}")]
-    InvalidRoomId {
-        kind: &'static str,
-        input: String,
-        reason: String,
-    },
-
     #[error(
         "room {room} is not known locally; run `matrix-chat --profile {profile} sync once` first, or check the ID"
     )]
-    RoomNotKnown { room: String, profile: String },
+    RoomNotKnown {
+        room: OwnedRoomId,
+        profile: ProfileName,
+    },
 
     #[error("room {room} was not found on the homeserver")]
     RoomNotFound {
-        room: String,
+        room: OwnedRoomOrAliasId,
         #[source]
         source: BoxError,
     },
@@ -171,7 +181,7 @@ pub enum AppError {
         "joining {room} was refused: {reason} (the room may be private, the invitation withdrawn, or you may be banned)"
     )]
     JoinRejected {
-        room: String,
+        room: OwnedRoomOrAliasId,
         reason: String,
         #[source]
         source: BoxError,
@@ -179,37 +189,44 @@ pub enum AppError {
 
     #[error("could not join {room}")]
     Join {
-        room: String,
+        room: OwnedRoomOrAliasId,
         #[source]
         source: BoxError,
     },
 
     #[error("room {room} is already in the left state; nothing was sent to the homeserver")]
-    RoomAlreadyLeft { room: String },
+    RoomAlreadyLeft { room: OwnedRoomId },
 
     #[error("cannot leave room {room}: membership is `{membership}`. {reason}")]
     LeaveUnsupported {
-        room: String,
-        membership: String,
+        room: OwnedRoomId,
+        membership: RoomMembership,
         reason: &'static str,
     },
 
     #[error(
         "leaving {room} would also leave its predecessor room(s), because the SDK leaves the whole upgrade chain:\n{rooms}\nNothing was left. Re-run with --include-predecessors to leave them all"
     )]
-    PredecessorsWouldBeLeft { room: String, rooms: String },
+    PredecessorsWouldBeLeft {
+        room: OwnedRoomId,
+        /// Preformatted list of the affected rooms, one per line.
+        rooms: String,
+    },
 
     #[error(
         "room {room} has a cyclic predecessor chain (through {cycle_at}); the SDK's leave operation would not terminate, so it was not called"
     )]
-    PredecessorCycle { room: String, cycle_at: String },
+    PredecessorCycle {
+        room: OwnedRoomId,
+        cycle_at: OwnedRoomId,
+    },
 
     #[error("the homeserver is rate-limiting requests; wait a little and retry")]
     RateLimited(#[source] BoxError),
 
     #[error("could not leave {room}")]
     Leave {
-        room: String,
+        room: OwnedRoomId,
         #[source]
         source: BoxError,
     },
@@ -217,7 +234,10 @@ pub enum AppError {
     #[error(
         "the homeserver accepted leaving {room}, but after synchronizing the room is still `{membership}`"
     )]
-    LeaveNotConfirmed { room: String, membership: String },
+    LeaveNotConfirmed {
+        room: OwnedRoomId,
+        membership: RoomMembership,
+    },
 
     #[error("could not listen for Ctrl+C")]
     Signal(#[source] std::io::Error),
