@@ -3,6 +3,7 @@
 //! ```text
 //! <data dir>/profiles/<profile>/session.json
 //! <data dir>/profiles/<profile>/sdk-store/
+//! <data dir>/profiles/<profile>/lock          (held while a command writes)
 //! ```
 //!
 //! This module knows nothing about the Matrix SDK.
@@ -17,6 +18,7 @@ const APP_NAME: &str = "matrix-chat";
 const PROFILES_DIR: &str = "profiles";
 const SESSION_FILE: &str = "session.json";
 const SDK_STORE_DIR: &str = "sdk-store";
+const LOCK_FILE: &str = "lock";
 
 /// Root of the application's data directory.
 #[derive(Debug, Clone)]
@@ -59,6 +61,7 @@ impl AppPaths {
             name: name.to_owned(),
             session_file: dir.join(SESSION_FILE),
             sdk_store: dir.join(SDK_STORE_DIR),
+            lock_file: dir.join(LOCK_FILE),
             dir,
         })
     }
@@ -71,6 +74,7 @@ pub struct ProfilePaths {
     pub dir: PathBuf,
     pub session_file: PathBuf,
     pub sdk_store: PathBuf,
+    pub lock_file: PathBuf,
 }
 
 impl ProfilePaths {
@@ -81,6 +85,40 @@ impl ProfilePaths {
             create_private_dir(dir)?;
         }
         Ok(())
+    }
+}
+
+/// An exclusive, advisory lock on a profile, held until dropped.
+///
+/// Only one process per profile may sync, join or log out at a time: two
+/// sync loops would race on the saved sync checkpoint. The OS releases the
+/// lock if the process dies, so a stale lock file is harmless.
+#[derive(Debug)]
+pub struct ProfileLock {
+    _file: std::fs::File,
+}
+
+impl ProfileLock {
+    pub fn acquire(profile: &ProfilePaths) -> Result<Self> {
+        let path = &profile.lock_file;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(path)
+            .map_err(|e| AppError::io("opening lock file", path, e))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(AppError::ProfileLocked {
+                profile: profile.name.clone(),
+                path: path.clone(),
+            }),
+            Err(std::fs::TryLockError::Error(e)) => Err(AppError::io("locking", path, e)),
+        }
     }
 }
 
@@ -164,6 +202,25 @@ mod tests {
             );
         }
         assert!(app.profile("alice-dev_2").is_ok());
+    }
+
+    #[test]
+    fn profile_lock_is_exclusive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = AppPaths::new(tmp.path());
+        let p = app.profile("alice").unwrap();
+        p.create_dirs(&app).unwrap();
+        let lock = ProfileLock::acquire(&p).unwrap();
+        assert!(matches!(
+            ProfileLock::acquire(&p),
+            Err(AppError::ProfileLocked { .. })
+        ));
+        // Another profile is unaffected.
+        let bob = app.profile("bob").unwrap();
+        bob.create_dirs(&app).unwrap();
+        let _bob_lock = ProfileLock::acquire(&bob).unwrap();
+        drop(lock);
+        assert!(ProfileLock::acquire(&p).is_ok());
     }
 
     #[cfg(unix)]

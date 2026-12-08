@@ -114,6 +114,78 @@ pub enum AppError {
 
     #[error("could not serialize session metadata")]
     Serialize(#[source] serde_json::Error),
+
+    #[error(
+        "profile `{profile}` is in use by another matrix-chat process (lock: {}); only one process per profile is supported",
+        path.display()
+    )]
+    ProfileLocked { profile: String, path: PathBuf },
+
+    #[error(
+        "the saved sync checkpoint in {} is invalid ({reason}); run `sync once --initial` to start over",
+        path.display()
+    )]
+    InvalidSyncCheckpoint { path: PathBuf, reason: &'static str },
+
+    #[error(
+        "the homeserver rejected the saved sync checkpoint; run `matrix-chat --profile {profile} sync once --initial` to start over"
+    )]
+    SyncCheckpointRejected {
+        profile: String,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error("could not save the sync checkpoint; synchronization stopped")]
+    CheckpointPersist(#[source] Box<AppError>),
+
+    #[error("the homeserver rejected the access token; log out and log in again")]
+    SessionRejected(#[source] BoxError),
+
+    #[error("synchronization failed")]
+    Sync(#[source] BoxError),
+
+    #[error("could not read the SDK's local state")]
+    LocalState(#[source] BoxError),
+
+    #[error("invalid room {kind} `{input}`: {reason}")]
+    InvalidRoomId {
+        kind: &'static str,
+        input: String,
+        reason: String,
+    },
+
+    #[error(
+        "room {room} is not known locally; run `matrix-chat --profile {profile} sync once` first, or check the ID"
+    )]
+    RoomNotKnown { room: String, profile: String },
+
+    #[error("room {room} was not found on the homeserver")]
+    RoomNotFound {
+        room: String,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error(
+        "joining {room} was refused: {reason} (the room may be private, the invitation withdrawn, or you may be banned)"
+    )]
+    JoinRejected {
+        room: String,
+        reason: String,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error("could not join {room}")]
+    Join {
+        room: String,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error("could not listen for Ctrl+C")]
+    Signal(#[source] std::io::Error),
 }
 
 impl AppError {

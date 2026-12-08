@@ -27,6 +27,11 @@ pub struct PersistedClientSession {
     pub sdk_store_path: PathBuf,
     pub sdk_store_passphrase: String,
     pub matrix_session: MatrixSession,
+    /// The `next_batch` token of the last sync whose response the SDK
+    /// processed successfully. `None` until the first sync. Absent in Phase 1
+    /// files, which therefore still load.
+    #[serde(default)]
+    pub sync_token: Option<String>,
 }
 
 /// Redacts the passphrase and tokens.
@@ -40,6 +45,7 @@ impl fmt::Debug for PersistedClientSession {
             .field("user_id", &self.matrix_session.meta.user_id)
             .field("device_id", &self.matrix_session.meta.device_id)
             .field("tokens", &"<redacted>")
+            .field("sync_token", &self.sync_token.as_ref().map(|_| "<present>"))
             .finish()
     }
 }
@@ -57,7 +63,29 @@ impl PersistedClientSession {
             sdk_store_path,
             sdk_store_passphrase,
             matrix_session,
+            sync_token: None,
         }
+    }
+
+    /// Records a new sync checkpoint and writes it to `path` atomically.
+    ///
+    /// `self` is only changed when the write succeeded, so a failed write
+    /// leaves both the file and the in-memory copy at the previous token.
+    pub fn save_sync_token(&mut self, path: &Path, token: String) -> Result<()> {
+        if self.sync_token.as_deref() == Some(token.as_str()) {
+            return Ok(());
+        }
+        validate_sync_token(&token).map_err(|reason| AppError::InvalidSyncCheckpoint {
+            path: path.to_owned(),
+            reason,
+        })?;
+        let mut updated = self.clone();
+        updated.sync_token = Some(token);
+        updated
+            .save(path)
+            .map_err(|e| AppError::CheckpointPersist(Box::new(e)))?;
+        *self = updated;
+        Ok(())
     }
 
     /// Writes the metadata atomically: a 0600 temporary file in the same
@@ -115,10 +143,42 @@ impl PersistedClientSession {
                 expected: SESSION_FORMAT_VERSION,
             });
         }
+        // The sync token is not validated here: a bad checkpoint must not
+        // make the profile unusable (login data is still fine, and
+        // `sync once --initial` must be able to replace it).
         serde_json::from_slice(&bytes).map_err(|source| AppError::SessionMalformed {
             path: path.to_owned(),
             source,
         })
+    }
+
+    /// The saved sync checkpoint, validated. `path` is only used in the
+    /// error message.
+    pub fn checked_sync_token(&self, path: &Path) -> Result<Option<String>> {
+        match &self.sync_token {
+            None => Ok(None),
+            Some(token) => {
+                validate_sync_token(token).map_err(|reason| AppError::InvalidSyncCheckpoint {
+                    path: path.to_owned(),
+                    reason,
+                })?;
+                Ok(Some(token.clone()))
+            }
+        }
+    }
+}
+
+/// Sync tokens are opaque, but a usable one is a non-empty string of
+/// printable ASCII without whitespace (it is sent as a query parameter).
+fn validate_sync_token(token: &str) -> std::result::Result<(), &'static str> {
+    if token.is_empty() {
+        Err("the sync token is empty")
+    } else if token.len() > 4096 {
+        Err("the sync token is too long")
+    } else if !token.chars().all(|c| c.is_ascii_graphic()) {
+        Err("the sync token contains invalid characters")
+    } else {
+        Ok(())
     }
 }
 
@@ -232,8 +292,85 @@ mod tests {
     }
 
     #[test]
+    fn phase1_file_without_sync_token_loads() {
+        let json = r#"{
+            "version": 1,
+            "homeserver_url": "http://localhost:8008/",
+            "sdk_store_path": "/data/profiles/bob/sdk-store",
+            "sdk_store_passphrase": "pp",
+            "matrix_session": {
+                "user_id": "@bob:matrix.localhost",
+                "device_id": "BOBDEVICE",
+                "access_token": "tok"
+            }
+        }"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.json");
+        std::fs::write(&path, json).unwrap();
+        let s = PersistedClientSession::load(&path, "bob").unwrap();
+        assert_eq!(s.sync_token, None);
+    }
+
+    #[test]
+    fn sync_token_is_persisted_and_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.json");
+        let mut session = sample();
+        session.save(&path).unwrap();
+        session
+            .save_sync_token(&path, "s72594_4483_1934".to_owned())
+            .unwrap();
+        assert_eq!(session.sync_token.as_deref(), Some("s72594_4483_1934"));
+        let loaded = PersistedClientSession::load(&path, "alice").unwrap();
+        assert_eq!(loaded, session);
+    }
+
+    #[test]
+    fn failed_checkpoint_write_keeps_previous_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.json");
+        let mut session = sample();
+        session.sync_token = Some("old_token".to_owned());
+        session.save(&path).unwrap();
+
+        // Make the rename fail: the target becomes a non-empty directory.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), b"x").unwrap();
+        let err = session
+            .save_sync_token(&path, "new_token".to_owned())
+            .unwrap_err();
+        assert!(matches!(err, AppError::CheckpointPersist(_)), "{err:?}");
+        assert_eq!(session.sync_token.as_deref(), Some("old_token"));
+    }
+
+    #[test]
+    fn invalid_sync_tokens_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.json");
+        for bad in ["", "has space", "line\nbreak"] {
+            let mut session = sample();
+            session.sync_token = Some(bad.to_owned());
+            session.save(&path).unwrap();
+            // The file still loads, but the checkpoint is refused.
+            let loaded = PersistedClientSession::load(&path, "alice").unwrap();
+            let err = loaded.checked_sync_token(&path).unwrap_err();
+            assert!(
+                matches!(err, AppError::InvalidSyncCheckpoint { .. }),
+                "{bad:?}: {err:?}"
+            );
+            let mut session = sample();
+            assert!(session.save_sync_token(&path, bad.to_owned()).is_err());
+            assert_eq!(session.sync_token, None);
+        }
+    }
+
+    #[test]
     fn debug_output_hides_secrets() {
-        let out = format!("{:?}", sample());
+        let mut session = sample();
+        session.sync_token = Some("s123_secret_batch".to_owned());
+        let out = format!("{session:?}");
+        assert!(!out.contains("s123_secret_batch"));
         assert!(!out.contains("s3cret-passphrase"));
         assert!(!out.contains("syt_secret_token"));
         assert!(out.contains("@alice:matrix.localhost"));
