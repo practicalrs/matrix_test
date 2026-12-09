@@ -101,3 +101,16 @@ phases can decide on them.
 - **Not exercised live:** rate limiting on leave or send, cyclic
   predecessor chains (a single Synapse cannot create one), network failure
   during send (the uncertain path is unit-tested only), and Ctrl+C timing.
+
+### Notes from earlier manual testing
+
+- **Tested outage (Phase 2).** Docker was not available, so the outage was
+  simulated with a TCP proxy that was stopped and restarted. `sync watch`
+  rode out a 20-second outage through SDK retries, then received an
+  invitation sent during the outage. With the homeserver down, `sync once`
+  fails in about a second with "homeserver ... is unreachable".
+- **Tested outage (Phase 2.5).** Alice's homeserver URL was pointed first
+  at a closed port, where the leave failed with "unreachable" and the
+  server still showed `join`. It was then pointed at a proxy that failed
+  `/sync` once the leave was through, which produced "Leave operation:
+  successful / Synchronization: failed".

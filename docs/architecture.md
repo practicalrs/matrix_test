@@ -177,7 +177,9 @@ fully processed. It is stored in `session.json` as `sync_token`.
   4. save the checkpoint. No `.await` follows this step, so cancellation
      cannot cut a write in half;
   5. emit `Connected` (the first time), `TimelineGap` and room diff events.
-- **Errors**: the SDK retries network errors, 429 and 5xx. Its final
+- **Errors**: the SDK retries network errors, 429 and 5xx with exponential
+  backoff (0.5 s, 1 s, 2 s and so on, at most 60 s between tries; a 429's
+  `retry_after` is honored). Its final
   error ends the loop, which emits `Disconnected`, and the command exits
   non-zero. A failed checkpoint write also ends the loop
   (`CheckpointPersist`). The SDK error is mapped to `SessionRejected`,
@@ -225,6 +227,60 @@ All reads use the SDK's local state, which sync fills:
   `--include-predecessors`), and refuses cycles. Then `Room::leave`, one
   sync, and a report of the leave result, sync result, local state and
   each predecessor's state, separately.
+
+### Leaving in detail
+
+`rooms leave` reports four things separately: the leave result (`left` or
+`invitation rejected`), whether the follow-up sync worked, the local state
+afterwards, and each predecessor's state. If the sync fails after a
+successful leave, it prints "Leave operation: successful /
+Synchronization: failed" and exits 0, like `rooms join`.
+
+Why local state is checked first: `Room::leave` returns `Ok` without
+sending anything for a left or banned room, so success would otherwise be
+reported falsely. `/sync` lists a room the user was banned from under
+`leave`, and the SDK marks it `Left`, so the app reads the user's own
+member event to tell a ban from a leave. Withdrawing a knock is out of
+scope.
+
+What `Room::leave` does: it sends `POST /rooms/{id}/leave` and marks the
+room `Left` in the store. For an invitation it also calls `Room::forget()`,
+which sends `/forget` and deletes the room from the store; a forget
+failure is only logged by the SDK.
+
+**Local state is not the same as the leave result.** A room missing from
+local state after leaving is not a failure. It can mean the SDK forgot an
+invitation, or the server forgot the room, and the app never re-adds a
+room by hand. Synapse delivers the user's own leave event in the next
+incremental sync, so in testing a rejected invitation was forgotten by the
+SDK and then recorded again as `left` by the follow-up sync. The command
+prints this case explicitly.
+
+**Predecessor rooms (SDK semantics).** `Room::leave()` follows the chain of
+`predecessor` fields in each room's `m.room.create` event, through rooms
+the client knows locally, and stops at the first room it does not know. It
+leaves every room in the chain that is joined, invited or knocked, up to 5
+at a time. It returns an error only if the selected room fails; a failure
+on a predecessor is only logged as a warning. It never follows successors,
+so leaving an old, tombstoned room leaves only that room (tested).
+
+The `predecessor` field is set by whoever created the newer room, and the
+SDK does not check it. In testing, Bob created a room whose create event
+named "P25 Victim", a room Alice had joined, as its predecessor, and
+invited Alice. Rejecting that invitation through `Room::leave()` also
+removed Alice from "P25 Victim". So the app:
+
+- works out the chain the same way before calling the SDK;
+- marks each predecessor as confirmed only if its own `m.room.tombstone`
+  points back at the next room in the chain;
+- refuses, and lists the affected rooms, when any predecessor would be
+  left, unless `--include-predecessors` is given;
+- after the leave, reports each predecessor's local state, because the SDK
+  does not report a failed predecessor;
+- refuses a cyclic chain: the SDK's loop has no cycle check and would not
+  terminate.
+
+The app does not send its own `/leave` request to get around this.
 
 ## 8. Message history retrieval
 

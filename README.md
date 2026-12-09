@@ -45,7 +45,8 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings
 ```
 
 SQLite is compiled in (`matrix-sdk/bundled-sqlite`), so no system
-`libsqlite3-dev` is needed.
+`libsqlite3-dev` is needed. The examples below use `cargo run --`; the
+built binary `target/debug/matrix-chat` takes the same arguments.
 
 ## Local homeserver
 
@@ -54,45 +55,112 @@ name `matrix.localhost`. The homeserver URL and the server name are different
 things: `--homeserver` takes the URL, and `--user` takes either a localpart
 (`alice`) or a full user ID (`@alice:matrix.localhost`).
 
-Create test users with Synapse's own tool:
+Create users with Synapse's own tool:
 
 ```bash
 docker compose exec synapse register_new_matrix_user http://localhost:8008 -c /data/homeserver.yaml
 ```
 
-## Profiles
+## Profiles, data and logs
 
 Every command takes `--profile NAME` (default `default`). A profile is one
 logged-in device with its own session file, SDK store and sync checkpoint.
 Profiles share nothing, so `alice` and `bob` can run side by side. A
 profile name may contain ASCII letters, digits, `-` and `_` (at most 64
-characters). `--data-dir DIR` replaces the platform data directory
-(`~/.local/share/matrix-chat` on Linux).
+characters).
+
+Data lives under the platform data directory (`~/.local/share/matrix-chat`
+on Linux), or under `--data-dir DIR` if given:
+
+```text
+profiles/<profile>/session.json   # 0600: homeserver URL, store path, store passphrase, Matrix session, sync checkpoint
+profiles/<profile>/sdk-store/     # SQLite stores, encrypted with the passphrase
+profiles/<profile>/lock           # advisory lock, held by every command that writes
+```
+
+Directories are created with mode 0700. `session.json` is written
+atomically (a temp file, fsync, then rename). Each profile has its own
+device, store and randomly generated 256-bit store passphrase.
+
+**One process per profile.** Commands that write (see the table below)
+take an exclusive lock on `profiles/<profile>/lock`, so a second writer
+fails with "profile is in use". Read-only commands still work while
+`sync watch` runs (see [known limitations](docs/known-limitations.md)
+about sharing the SDK store).
+
+**Logs** go to stderr. By default only this app's warnings are shown. Set
+`RUST_LOG=info` (or `debug`) for lifecycle logs with room IDs, event IDs
+and durations. Sync tokens, passwords, access tokens and message text are
+never logged.
+
+## Command reference
+
+`matrix-chat [--profile NAME] [--data-dir DIR] <command>`. `--help` works
+on every command and subcommand.
+
+| Command | Options | Lock | Contacts the server |
+|---|---|---|---|
+| `login` | `--user USER` (required), `--homeserver URL` (default `http://localhost:8008`) | yes | yes |
+| `whoami` | — | no | yes (`/account/whoami`) |
+| `logout` | — | yes | yes |
+| `sync once` | `--initial`: ignore the checkpoint | yes | yes |
+| `sync watch` | — | yes | yes, until Ctrl+C |
+| `rooms list` | `--state all\|joined\|invited\|left` (default `all`) | no | no, local state only |
+| `rooms show ROOM_ID` | — | no | only for a joined room whose encryption state is unknown |
+| `rooms join ROOM` | `ROOM` is a room ID or alias; `--via SERVER` (repeatable) | yes | yes, then one sync |
+| `rooms leave ROOM_ID` | `--include-predecessors` | yes | yes, then one sync |
+| `messages history` | `--room ROOM_ID` (required), `--limit 1-100` (default 20), `--from TOKEN`, `--event-ids` | yes | yes |
+| `messages send` | `--room ROOM_ID`, `--body TEXT` (both required) | yes | yes, one attempt |
+| `messages watch` | `--room ROOM_ID` (required), `--event-ids` | yes | yes, until Ctrl+C |
+
+Room IDs may be legacy (`!opaque:matrix.localhost`) or room version 12
+(`!opaque`). They are parsed with Ruma and kept exactly as typed. Only
+`rooms join` accepts an alias (`#name:server`). Every argument is validated
+before anything runs; invalid input is a usage error.
+
+**Exit codes:**
+
+| Code | Meaning |
+|---|---|
+| 0 | Success. Also when `sync watch` or `messages watch` is stopped with Ctrl+C, and when `rooms join` or `rooms leave` succeeded but its follow-up sync failed (a warning is printed). |
+| 1 | The command failed. The error and its causes are printed to stderr. |
+| 2 | Invalid arguments (usage error from the argument parser). |
 
 ## Usage
+
+### Authentication
 
 ```bash
 # Log in (the password is prompted for and never echoed or stored)
 cargo run -- --profile alice login --homeserver http://localhost:8008 --user alice
-cargo run -- --profile bob   login --homeserver http://localhost:8008 --user bob
+cargo run -- --profile bob   login --user @bob:matrix.localhost
 
-# Restore the saved session, in a new process, without a password
+# Restore the saved session, in a new process, and check the token with the server
 cargo run -- --profile alice whoami
 
 # Log out on the server and delete the profile's local data
 cargo run -- --profile alice logout
 ```
 
-### Synchronization and rooms
+The password is asked for only after the homeserver has answered. A failed
+login leaves nothing behind: no session file, no store, and the new device
+is logged out. `login` refuses a profile that is already logged in. If the
+server-side logout fails, local data is kept.
+
+### Synchronization
 
 ```bash
 # One sync: initial the first time, then incremental from the saved checkpoint
 cargo run -- --profile alice sync once
 cargo run -- --profile alice sync once --initial   # ignore the checkpoint
 
-# Sync continuously; prints room changes (no messages). Stop with Ctrl+C.
+# Sync continuously; prints room changes (not messages). Stop with Ctrl+C.
 cargo run -- --profile alice sync watch
+```
 
+### Rooms
+
+```bash
 # Rooms from local state (run `sync once` first to refresh)
 cargo run -- --profile alice rooms list                  # --state all (default)
 cargo run -- --profile alice rooms list --state joined   # joined | invited | left
@@ -103,6 +171,10 @@ cargo run -- --profile alice rooms join '!roomid:matrix.localhost'
 cargo run -- --profile alice rooms join '#rust-playground:matrix.localhost'
 cargo run -- --profile alice rooms join '!id:other.server' --via other.server
 ```
+
+`rooms list` shows the encryption state the SDK has seen, which is often
+`unknown` for unencrypted rooms. `rooms show` asks the server for a joined
+room.
 
 ### Leaving rooms and rejecting invitations
 
@@ -115,13 +187,11 @@ cargo run -- --profile alice rooms leave '!opaque:matrix.localhost'             
 cargo run -- --profile alice rooms leave '!new' --include-predecessors
 ```
 
-Only room IDs are accepted, not aliases. They are parsed with ruma's
-`RoomId` and kept exactly as typed: no server name is added or removed.
-
-`login --homeserver` defaults to `http://localhost:8008`.
-
-Logs go to stderr. By default only this app's warnings are shown. Set
-`RUST_LOG=info` (or `debug`) for lifecycle logs.
+The room must be known locally (sync first) and `joined` or `invited`. A
+room that is already left, banned or knocked is refused without sending
+anything. If the SDK would also leave older rooms in the upgrade chain,
+the command lists them and refuses unless `--include-predecessors` is
+given.
 
 ### Messages
 
@@ -137,6 +207,7 @@ cargo run -- --profile alice messages send --room '!roomid' --body 'Hello Bob!'
 
 # Print new messages as they arrive, until Ctrl+C (run `sync once` first)
 cargo run -- --profile alice messages watch --room '!roomid'
+cargo run -- --profile alice messages watch --room '!roomid' --event-ids
 ```
 
 Only joined rooms can be read or written. Message text from others is
@@ -146,134 +217,37 @@ device cannot decrypt show as `[unable to decrypt]`. A failed send says
 whether the message was rejected, not sent, or **may** have been sent; in
 the last case, check the history before sending it again.
 
-## Data layout
+## How it works
 
-Under the platform data directory (`~/.local/share/matrix-chat` on Linux):
+The SDK does the Matrix work: it sends requests, stores rooms, state and
+keys in its SQLite store, encrypts and decrypts, and retries failed
+requests. The application decides where to start, when progress is
+recorded, and what to report. In short:
 
-```text
-profiles/<profile>/session.json   # 0600: homeserver URL, store path, store passphrase, Matrix session
-profiles/<profile>/sdk-store/     # SQLite stores, encrypted with the passphrase
-profiles/<profile>/lock           # advisory lock, held by every command that writes
-```
-
-Directories are created with mode 0700. `session.json` is written atomically
-(a temp file, fsync, then rename). Each profile has its own device, store and
-randomly generated 256-bit store passphrase.
-
-## How synchronization works
-
-The SDK does the Matrix work: it sends `/sync`, processes each response
-into its SQLite store (rooms, membership, room state, encryption keys) and
-retries failed requests. The application decides where to start and records
-how far it got.
-
-- **Checkpoint.** `session.json` has a `sync_token` field: the `next_batch`
-  of the last response the SDK processed successfully. Phase 1 files have
-  no such field and load as "never synced" (`#[serde(default)]`). The token
-  is written with the same atomic write as the rest of the file, only after
-  a successful sync. A failed sync, or a failed write, leaves the previous
-  token in place.
-- **`sync once`** restores the client, reads the checkpoint, and calls
-  `Client::sync_once` with that token. With no checkpoint (or `--initial`)
-  it sends no token, which is an initial sync. The server timeout is 0, so
-  the command returns at once instead of long-polling. Then it saves the
-  new checkpoint and prints a summary.
-- **`sync watch`** starts `Client::sync_with_result_callback` from the
-  checkpoint (30 s long-polls). After each response, the callback saves the
-  checkpoint and, if the response touched any room, compares the room list
-  with the previous one and prints what changed. An empty response prints
-  nothing. If the checkpoint cannot be saved, syncing stops with an error.
+- **Sync checkpoint.** `session.json` stores the `next_batch` token of the
+  last fully processed response. It is written atomically, and only after
+  success. `sync once` and `sync watch` resume from it, so the initial
+  sync is not repeated. The SDK store and the checkpoint are not updated
+  together, so after a crash some events can be processed twice.
 - **Retries.** The SDK retries network errors, 429s and 5xxs with
-  exponential backoff (0.5 s, 1 s, 2 s and so on, at most 60 s between
-  tries). One-shot commands allow 2 retries. `sync watch` allows 10, which
-  covers an outage of about three minutes. When the retries run out, the
-  error is printed and the process exits non-zero. The app has no retry
-  loop of its own.
-- **Stopping.** On Ctrl+C the sync future is dropped. That cancels the
-  in-flight long-poll; the app spawns no tasks. A checkpoint write contains
-  no `await`, so cancelling can't cut one off halfway.
-- **Resuming.** The next `sync once` or `sync watch` starts from the saved
-  checkpoint, so it does not repeat the initial sync.
+  exponential backoff: 2 retries for one-shot commands, 10 (about three
+  minutes) for `sync watch` and `messages watch`. After that the command
+  exits with an error. The app has no retry loop of its own.
+- **Stopping.** Ctrl+C cancels the in-flight long-poll. A checkpoint write
+  is never cut off halfway.
+- **Leaving.** Local state is checked before anything is sent, and the
+  SDK's upgrade-chain walk is predicted so the user can be warned. A
+  follow-up sync then shows the result. The leave result, sync result and
+  local state are reported separately.
+- **Messages.** History is read from the server page by page and never
+  cached. `messages watch` delivers each message at least once: the
+  checkpoint moves only after the messages of a response are printed.
+  Sending is a single attempt.
 
-The SDK store and `session.json` are separate files. They are not updated
-together atomically. If the process dies after the SDK stored a response
-but before the checkpoint was written, the next run sends the older token
-and gets some events again. The SDK handles events it has already seen;
-the app does not claim exactly-once delivery.
-
-**One process per profile.** `login`, `logout`, `sync once`, `sync watch`,
-`rooms join`, `rooms leave` and the `messages` commands take an exclusive
-lock on `profiles/<profile>/lock`, so a second writer fails with "profile
-is in use". `rooms list`, `rooms show` and `whoami` only read, so they
-still work while `sync watch` runs (see
-[known limitations](docs/known-limitations.md) about sharing the SDK store).
-Profiles do not share anything, so Alice and Bob can sync at the same time.
-
-## How leaving works
-
-`rooms leave` takes the profile lock, restores the session, and then:
-
-1. **Checks local state.** The room must be known locally, which takes a
-   previous sync. It must be `joined` or `invited`:
-   - `left`: refused, and nothing is sent. This check matters because
-     `Room::leave` returns `Ok` without sending anything for a left or
-     banned room, so success would otherwise be reported falsely.
-   - `banned`: refused. `/sync` lists such a room under `leave` and the
-     SDK marks it `Left`, so the app reads the user's own member event to
-     tell a ban from a leave.
-   - `knocked`: refused, because withdrawing a knock is out of scope.
-2. **Looks at predecessors.** See below.
-3. **Calls `Room::leave()`.** The SDK sends `POST /rooms/{id}/leave`, then
-   marks the room `Left` in its store. For an invitation it also calls
-   `Room::forget()`, which sends `/forget` and deletes the room from the
-   store. A forget failure is only logged by the SDK.
-4. **Runs one incremental sync** from the saved checkpoint, then reads the
-   room again.
-5. **Reports four things separately:**
-   - the leave result (`left` or `invitation rejected`);
-   - whether the sync worked;
-   - the local state afterwards (`left`, or not kept locally);
-   - each predecessor's state.
-
-   If the sync fails after a successful leave, the command reports
-   "Leave operation: successful / Synchronization: failed" and exits 0,
-   like `rooms join`.
-
-**Local state is not the same as the leave result.** A room missing from
-local state after leaving is not treated as a failure. Missing can mean
-the SDK forgot an invitation, or the server forgot the room. The room is
-never re-added by hand. Synapse delivers the user's own leave event in the
-next incremental sync. In testing, a rejected invitation was therefore
-forgotten by the SDK and then recorded again as `left` by the follow-up
-sync. The command prints this case explicitly.
-
-### Predecessor rooms (SDK semantics)
-
-`Room::leave()` follows the chain of `predecessor` fields in each room's
-`m.room.create` event, through rooms the client knows locally. It stops at
-the first room it does not know. It leaves every room in the chain that
-is joined, invited or knocked, up to 5 at a time. It returns an error only
-if the selected room fails; a failure on a predecessor is only logged as
-a warning. It never follows successors, so leaving an old, tombstoned room
-leaves only that room (tested).
-
-The `predecessor` field is set by whoever created the newer room, and the
-SDK does not check it. In testing, Bob created a room whose create event
-named "P25 Victim", a room Alice had joined, as its predecessor, and
-invited Alice. Rejecting that invitation through `Room::leave()` also
-removed Alice from "P25 Victim". So the app:
-
-- works out the chain the same way before calling the SDK;
-- marks each predecessor as confirmed only if its own
-  `m.room.tombstone` points back at the next room in the chain;
-- refuses, and lists the affected rooms, when any predecessor would be
-  left, unless `--include-predecessors` is given;
-- after the leave, reports each predecessor's local state, because the
-  SDK does not report a failed predecessor;
-- refuses a cyclic chain. The SDK's loop has no cycle check and would not
-  terminate.
-
-The app does not send its own `/leave` request to get around this.
+Details, diagrams and crash behavior are in
+[docs/architecture.md](docs/architecture.md). The split between
+application, SDK and protocol is in
+[docs/sdk-responsibilities.md](docs/sdk-responsibilities.md).
 
 ## Integration tests (live Synapse)
 
@@ -316,28 +290,12 @@ Development only. The main points:
 - The access token and store passphrase are in a plain JSON file,
   protected only by file permissions. The password is not zeroized.
 - `RUST_LOG=trace` turns on the SDK's own very detailed logging. Don't
-  share trace logs. Sync tokens are always removed from logs.
+  share trace logs.
 - Delivery from `messages watch` is at least once. Sending is one attempt,
   never retried. There is no message cache, send queue or device
   verification.
-- **Encryption state is often `unknown`** in `rooms list`. `rooms show`
-  asks the homeserver for a joined room.
+- Text messages only; no room creation, invitations or room settings.
 
-The full list is in [docs/known-limitations.md](docs/known-limitations.md),
-and security notes are in [docs/security-review.md](docs/security-review.md).
-
-### Notes from earlier manual testing
-
-- **Tested outage (Phase 2).** Docker was not available, so the outage
-  was simulated with a TCP proxy that was stopped and restarted.
-  `sync watch` rode out a 20-second outage through SDK retries, then
-  received an invitation sent during the outage. With the homeserver down,
-  `sync once` fails in about a second with "homeserver ... is unreachable".
-- **Tested outage (Phase 2.5).** Alice's homeserver URL was pointed first
-  at a closed port, where the leave failed with "unreachable" and the
-  server still showed `join`. It was then pointed at a proxy that failed
-  `/sync` once the leave was through, which produced "Leave operation:
-  successful / Synchronization: failed".
-- **Not tested live:** rate limiting on leave or send (it maps to
-  "rate-limiting requests" after the SDK's own retries), and cyclic
-  predecessor chains (a single Synapse assigns room IDs itself).
+The full list, including notes from earlier manual outage testing, is in
+[docs/known-limitations.md](docs/known-limitations.md). Security notes are
+in [docs/security-review.md](docs/security-review.md).
