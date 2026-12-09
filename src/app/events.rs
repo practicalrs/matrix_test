@@ -1,7 +1,8 @@
 //! Application events emitted while synchronizing.
 //!
-//! They describe changes to the room list, not individual Matrix events, and
-//! never carry message contents.
+//! Most describe changes to the room list. `MessageReceived` carries one
+//! message of the room being watched (`messages watch`) and is the only
+//! event with message contents.
 
 use std::collections::BTreeMap;
 
@@ -9,7 +10,7 @@ use matrix_sdk::ruma::OwnedRoomId;
 use serde::{Deserialize, Serialize};
 
 use super::models::RoomSummary;
-use crate::domain::SyncMode;
+use crate::domain::{ChatMessage, SyncMode};
 
 /// What this client can tell about its connection. The SDK retries failed
 /// requests internally without reporting each attempt, so `Connecting` covers
@@ -41,6 +42,14 @@ pub enum AppEvent {
         current: RoomSummary,
     },
     RoomRemoved(OwnedRoomId),
+    /// A new message in the watched room. Delivery is at least once: after
+    /// a restart, or alongside `messages history`, the same event ID can be
+    /// seen again.
+    MessageReceived(ChatMessage),
+    /// The server left out part of the watched room's timeline (the sync
+    /// response was `limited`). The missing messages are not delivered;
+    /// they can be read with `messages history`.
+    TimelineGap(OwnedRoomId),
     /// The loop stopped because shutdown was requested.
     SyncStopped,
 }

@@ -2,6 +2,7 @@
 
 pub mod authentication;
 pub mod client_factory;
+pub mod messages;
 pub mod rooms;
 pub mod session;
 pub mod synchronization;

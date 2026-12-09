@@ -5,6 +5,10 @@
 use matrix_sdk::ruma::OwnedRoomId;
 
 use crate::domain::SyncMode;
+pub use crate::domain::message::{
+    ChatMessage, MessageBody, MessageEncryptionState, MessageKind, MessageLimit, MessagePage,
+    MessagePaginationToken, MessageTimestamp, SendStatus, SentMessage,
+};
 pub use crate::domain::room::{
     EncryptionState, LeaveRoomResult, RoomDisplayName, RoomMembership, RoomSummary,
 };

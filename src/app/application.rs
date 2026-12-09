@@ -13,10 +13,12 @@ use super::models::{
     LeaveOutcome, LeavePlan, LeaveRoomResult, PredecessorLeaveOutcome, RoomCounts, RoomFilter,
     RoomMembership, RoomSummary, SyncSummary,
 };
+use super::models::{MessageBody, MessageLimit, MessagePage, MessagePaginationToken, SentMessage};
 use crate::commands::load_profile_session;
 use crate::config::{ProfileLock, ProfilePaths};
 use crate::domain::{ProfileName, SyncMode, SyncToken};
 use crate::error::{AppError, Result};
+use crate::matrix::messages::{self, DeliveryTracker, MessageReceiver};
 use crate::matrix::synchronization::{self, SyncContext};
 use crate::matrix::{MatrixClientFactory, PersistedClientSession, RetryPolicy, rooms};
 
@@ -171,8 +173,67 @@ impl Application {
         S: Future<Output = Result<()>>,
         E: FnMut(AppEvent),
     {
+        self.run_watch(shutdown, on_event, None).await
+    }
+
+    /// Like [`watch`](Self::watch), and also delivers new messages of one
+    /// joined room as [`AppEvent::MessageReceived`], in the order the SDK
+    /// processed them. Uses the same sync loop; nothing else syncs.
+    ///
+    /// Requires a saved checkpoint: an initial sync returns a snapshot of
+    /// recent history, which must not be reported as newly received.
+    ///
+    /// Message event handlers are registered before the first request and
+    /// feed a bounded channel. A sync checkpoint is saved only after every
+    /// message of its response has been passed to `on_event`, so a crash or
+    /// Ctrl+C never skips a message (it may repeat one: delivery is at least
+    /// once, identified by event ID).
+    pub async fn watch_messages<S, E>(
+        &mut self,
+        room_id: &RoomId,
+        shutdown: S,
+        on_event: E,
+    ) -> Result<()>
+    where
+        S: Future<Output = Result<()>>,
+        E: FnMut(AppEvent),
+    {
+        if self
+            .session
+            .checked_sync_token(&self.profile.session_file)?
+            .is_none()
+        {
+            return Err(AppError::NoSyncCheckpoint {
+                profile: self.profile.name.clone(),
+            });
+        }
+        let (receiver, tracker) = messages::subscribe(&self.client, room_id, &self.profile.name)?;
+        let stream = MessageStream {
+            room_id: room_id.to_owned(),
+            receiver,
+            tracker,
+        };
+        let result = self.run_watch(shutdown, on_event, Some(stream)).await;
+        tracing::info!(room_id = %room_id, "message event handlers removed");
+        result
+    }
+
+    async fn run_watch<S, E>(
+        &mut self,
+        shutdown: S,
+        on_event: E,
+        messages: Option<MessageStream>,
+    ) -> Result<()>
+    where
+        S: Future<Output = Result<()>>,
+        E: FnMut(AppEvent),
+    {
         let on_event = RefCell::new(on_event);
         let emit = |event: AppEvent| (on_event.borrow_mut())(event);
+        let (watched_room, mut receiver, tracker) = match messages {
+            Some(m) => (Some(m.room_id), Some(m.receiver), Some(m.tracker)),
+            None => (None, None, None),
+        };
 
         let token = self
             .session
@@ -210,8 +271,25 @@ impl Application {
             let emit = &emit;
             let session_file = &profile.session_file;
             let profile_name = &profile.name;
+            let tracker = tracker.as_ref();
+            let watched_room = watched_room.as_deref();
 
             let on_response = move |response: matrix_sdk::sync::SyncResponse| async move {
+                // The SDK has run the event handlers for this response.
+                // Hold the checkpoint until their messages are handled.
+                if let Some(tracker) = tracker {
+                    if let Some(e) = tracker.failure() {
+                        return Err(e);
+                    }
+                    tracker.wait_until_processed().await?;
+                }
+                let gap = watched_room.is_some_and(|id| {
+                    response
+                        .rooms
+                        .joined
+                        .get(id)
+                        .is_some_and(|update| update.timeline.limited)
+                });
                 let changed = !response.rooms.is_empty();
                 tracing::debug!(
                     rooms_updated = response.rooms.iter_all_room_ids().count(),
@@ -239,6 +317,10 @@ impl Application {
                     st.connection = ConnectionState::Connected;
                     emit(AppEvent::ConnectionStateChanged(ConnectionState::Connected));
                 }
+                if gap && let Some(id) = watched_room {
+                    tracing::info!(room_id = %id, "timeline gap: the server left out older events");
+                    emit(AppEvent::TimelineGap(id.to_owned()));
+                }
                 if let Some(new_rooms) = new_rooms {
                     let events = diff_rooms(&st.rooms, &new_rooms);
                     if new_rooms.len() != st.rooms.len() {
@@ -257,6 +339,22 @@ impl Application {
                 Ok(())
             };
 
+            // Hands queued messages to `on_event`. Runs alongside the sync
+            // loop, in the same task, so a full channel drains while the
+            // event handler waits.
+            let consume = async {
+                let Some(receiver) = receiver.as_mut() else {
+                    return std::future::pending().await;
+                };
+                while let Some(message) = receiver.recv().await {
+                    emit(AppEvent::MessageReceived(message));
+                    receiver.mark_processed();
+                }
+                Err(AppError::MessageDelivery(
+                    "the message event handler stopped",
+                ))
+            };
+
             let ctx = SyncContext {
                 profile: profile_name,
             };
@@ -268,10 +366,22 @@ impl Application {
                         Err(e) => Err(e),
                     }
                 }
+                result = consume => result,
                 result = shutdown => result.map(|()| true),
             }
         };
         drop(state);
+
+        // Messages already queued when shutdown arrived were received from
+        // the server; show them rather than drop them. Their checkpoint was
+        // not saved, so they will be delivered again next time.
+        if let (Ok(true), Some(receiver)) = (&outcome, receiver.as_mut()) {
+            while let Some(message) = receiver.try_recv() {
+                emit(AppEvent::MessageReceived(message));
+                receiver.mark_processed();
+            }
+        }
+        drop(tracker);
 
         match outcome {
             Ok(_) => {
@@ -287,6 +397,29 @@ impl Application {
                 Err(e)
             }
         }
+    }
+
+    /// One page of a joined room's history, oldest message first, going
+    /// back from `from` (or from the newest event).
+    pub async fn message_history(
+        &self,
+        room_id: &RoomId,
+        limit: MessageLimit,
+        from: Option<&MessagePaginationToken>,
+    ) -> Result<MessagePage> {
+        tracing::info!(profile = %self.profile.name, room_id = %room_id, "message history requested");
+        messages::history(&self.client, room_id, &self.profile.name, limit, from).await
+    }
+
+    /// Sends a plain-text message to a joined room, once. Success means the
+    /// homeserver accepted the event, nothing more.
+    pub async fn send_text_message(
+        &self,
+        room_id: &RoomId,
+        body: MessageBody,
+    ) -> Result<SentMessage> {
+        tracing::info!(profile = %self.profile.name, room_id = %room_id, "message send requested");
+        messages::send_text(&self.client, room_id, &self.profile.name, body).await
     }
 
     /// Rooms from the SDK's local state.
@@ -482,6 +615,13 @@ impl Application {
             .await
             .map(|r| r.membership)
     }
+}
+
+/// The live message stream of the room being watched.
+struct MessageStream {
+    room_id: OwnedRoomId,
+    receiver: MessageReceiver,
+    tracker: DeliveryTracker,
 }
 
 struct WatchState<'a> {

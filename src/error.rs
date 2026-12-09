@@ -241,6 +241,68 @@ pub enum AppError {
 
     #[error("could not listen for Ctrl+C")]
     Signal(#[source] std::io::Error),
+
+    #[error(
+        "you are not a joined member of room {room} (membership: `{membership}`); only joined rooms can be read or written"
+    )]
+    RoomNotJoined {
+        room: OwnedRoomId,
+        membership: RoomMembership,
+    },
+
+    #[error(
+        "no synchronization checkpoint is available.\n\nRun:\nmatrix-chat --profile {profile} sync once\n\nThen start message watching."
+    )]
+    NoSyncCheckpoint { profile: ProfileName },
+
+    #[error(
+        "the homeserver rejected the pagination token; use a token printed by a previous `messages history` for this room, or omit --from"
+    )]
+    InvalidPaginationToken(#[source] BoxError),
+
+    #[error("the history of room {room} is not accessible to you: {reason}")]
+    HistoryForbidden {
+        room: OwnedRoomId,
+        reason: String,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error("could not retrieve the history of room {room}")]
+    History {
+        room: OwnedRoomId,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error("the homeserver rejected the message to {room}: {reason}. The message was not sent")]
+    MessageRejected {
+        room: OwnedRoomId,
+        reason: String,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error("the message to {room} was not sent: {stage}")]
+    MessageNotSent {
+        room: OwnedRoomId,
+        stage: &'static str,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error(
+        "sending the message to {room} failed, and it is unknown whether the homeserver accepted it. It was not retried. Check the room history (`matrix-chat --profile {profile} messages history --room {room}`) before sending it again"
+    )]
+    MessageSendUncertain {
+        room: OwnedRoomId,
+        profile: ProfileName,
+        #[source]
+        source: BoxError,
+    },
+
+    #[error("message delivery stopped: {0}")]
+    MessageDelivery(&'static str),
 }
 
 impl AppError {

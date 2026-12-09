@@ -7,6 +7,7 @@
 
 pub mod homeserver;
 pub mod identity;
+pub mod message;
 pub mod profile;
 pub mod room;
 pub mod secrets;
@@ -14,6 +15,10 @@ pub mod synchronization;
 
 pub use homeserver::{HomeserverUrl, HomeserverUrlError};
 pub use identity::{LoginIdentifier, LoginIdentifierError};
+pub use message::{
+    ChatMessage, MessageBody, MessageBodyError, MessageEncryptionState, MessageKind, MessageLimit,
+    MessagePage, MessagePaginationToken, MessageTimestamp, SendStatus, SentMessage,
+};
 pub use profile::{ProfileName, ProfileNameError};
 pub use room::{EncryptionState, LeaveRoomResult, RoomDisplayName, RoomMembership, RoomSummary};
 pub use secrets::StorePassphrase;

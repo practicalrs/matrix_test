@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use matrix_chat::cli::{Cli, Command, RoomsCommand, SyncCommand};
+use matrix_chat::cli::{Cli, Command, MessagesCommand, RoomsCommand, SyncCommand};
 use matrix_chat::commands;
 use matrix_chat::config::AppPaths;
 use matrix_chat::error::Result;
@@ -74,5 +74,14 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Rooms(RoomsCommand::Join(args)) => commands::rooms::join(&profile, args).await,
         Command::Rooms(RoomsCommand::Leave(args)) => commands::rooms::leave(&profile, args).await,
+        Command::Messages(MessagesCommand::History(args)) => {
+            commands::messages::history(&profile, args).await
+        }
+        Command::Messages(MessagesCommand::Send(args)) => {
+            commands::messages::send(&profile, args).await
+        }
+        Command::Messages(MessagesCommand::Watch(args)) => {
+            commands::messages::watch(&profile, args).await
+        }
     }
 }

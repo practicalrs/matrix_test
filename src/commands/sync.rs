@@ -106,6 +106,8 @@ fn print_event(event: AppEvent) {
         }
         AppEvent::RoomRemoved(room_id) => println!("- {}", printable(room_id.as_str())),
         AppEvent::SyncStopped => println!("Synchronization stopped"),
+        // Only `messages watch` subscribes to messages.
+        AppEvent::MessageReceived(_) | AppEvent::TimelineGap(_) => {}
     }
 }
 

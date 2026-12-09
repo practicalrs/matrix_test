@@ -10,9 +10,11 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use matrix_sdk::ruma::{OwnedRoomId, OwnedRoomOrAliasId, OwnedServerName};
 
-use crate::domain::{HomeserverUrl, LoginIdentifier, ProfileName};
+use crate::domain::{
+    HomeserverUrl, LoginIdentifier, MessageBody, MessageLimit, MessagePaginationToken, ProfileName,
+};
 
-/// Minimal headless Matrix client: login, sync and room discovery.
+/// Minimal headless Matrix client: login, sync, rooms and text messages.
 #[derive(Debug, Parser)]
 #[command(name = "matrix-chat", version, about)]
 pub struct Cli {
@@ -42,6 +44,62 @@ pub enum Command {
     /// List, inspect, join and leave rooms.
     #[command(subcommand)]
     Rooms(RoomsCommand),
+    /// Read, send and watch text messages in a joined room.
+    #[command(subcommand)]
+    Messages(MessagesCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MessagesCommand {
+    /// Show one page of a room's history, oldest first.
+    History(MessagesHistoryArgs),
+    /// Send a plain-text message.
+    Send(MessagesSendArgs),
+    /// Print new messages as they arrive, until Ctrl+C.
+    Watch(MessagesWatchArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct MessagesHistoryArgs {
+    /// Room ID, e.g. `!abc:matrix.localhost` or `!abc` (room version 12).
+    #[arg(long)]
+    pub room: OwnedRoomId,
+
+    /// How many events to request (1-100). A page can show fewer messages:
+    /// reactions, edits and similar events count against the limit.
+    #[arg(long, default_value_t = MessageLimit::DEFAULT)]
+    pub limit: MessageLimit,
+
+    /// Continue from the "Next page token" printed by a previous call, to
+    /// get older messages.
+    #[arg(long, value_name = "TOKEN")]
+    pub from: Option<MessagePaginationToken>,
+
+    /// Also show each message's event ID.
+    #[arg(long)]
+    pub event_ids: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct MessagesSendArgs {
+    /// Room ID, e.g. `!abc:matrix.localhost` or `!abc` (room version 12).
+    #[arg(long)]
+    pub room: OwnedRoomId,
+
+    /// The message text, sent exactly as given (line breaks included).
+    #[arg(long)]
+    pub body: MessageBody,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct MessagesWatchArgs {
+    /// Room ID, e.g. `!abc:matrix.localhost` or `!abc` (room version 12).
+    #[arg(long)]
+    pub room: OwnedRoomId,
+
+    /// Also show each message's event ID.
+    #[arg(long)]
+    pub event_ids: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -272,6 +330,125 @@ mod tests {
         };
         assert!(args.room.is_room_id());
         assert_eq!(args.via[0].as_str(), "other.example");
+    }
+
+    #[test]
+    fn parses_messages() {
+        let cli = Cli::try_parse_from([
+            "matrix-chat",
+            "--profile",
+            "alice",
+            "messages",
+            "history",
+            "--room",
+            "!r:x",
+        ])
+        .unwrap();
+        let Command::Messages(MessagesCommand::History(args)) = cli.command else {
+            panic!("expected messages history");
+        };
+        assert_eq!(args.room.as_str(), "!r:x");
+        assert_eq!(args.limit.get(), 20);
+        assert!(args.from.is_none());
+
+        let cli = Cli::try_parse_from([
+            "matrix-chat",
+            "messages",
+            "history",
+            "--room",
+            "!r",
+            "--limit",
+            "5",
+            "--from",
+            "t47429-4392820_219380",
+        ])
+        .unwrap();
+        let Command::Messages(MessagesCommand::History(args)) = cli.command else {
+            panic!("expected messages history");
+        };
+        assert_eq!(args.limit.get(), 5);
+        assert_eq!(args.from.unwrap().as_str(), "t47429-4392820_219380");
+
+        let cli = Cli::try_parse_from([
+            "matrix-chat",
+            "messages",
+            "send",
+            "--room",
+            "!r:x",
+            "--body",
+            "  Hello Bob!\nHow are you? 🚀",
+        ])
+        .unwrap();
+        let Command::Messages(MessagesCommand::Send(args)) = cli.command else {
+            panic!("expected messages send");
+        };
+        assert_eq!(args.body.as_str(), "  Hello Bob!\nHow are you? 🚀");
+
+        let cli =
+            Cli::try_parse_from(["matrix-chat", "messages", "watch", "--room", "!r:x"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Messages(MessagesCommand::Watch(MessagesWatchArgs {
+                event_ids: false,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_message_arguments() {
+        for args in [
+            &[
+                "matrix-chat",
+                "messages",
+                "history",
+                "--room",
+                "!r:x",
+                "--limit",
+                "0",
+            ][..],
+            &[
+                "matrix-chat",
+                "messages",
+                "history",
+                "--room",
+                "!r:x",
+                "--limit",
+                "101",
+            ],
+            &[
+                "matrix-chat",
+                "messages",
+                "history",
+                "--room",
+                "!r:x",
+                "--from",
+                "a b",
+            ],
+            &["matrix-chat", "messages", "history", "--room", "#alias:x"],
+            &[
+                "matrix-chat",
+                "messages",
+                "send",
+                "--room",
+                "!r:x",
+                "--body",
+                "",
+            ],
+            &[
+                "matrix-chat",
+                "messages",
+                "send",
+                "--room",
+                "!r:x",
+                "--body",
+                "   ",
+            ],
+            &["matrix-chat", "messages", "send", "--room", "!r:x"],
+            &["matrix-chat", "messages", "watch"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "accepted {args:?}");
+        }
     }
 
     #[test]
