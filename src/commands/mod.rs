@@ -5,22 +5,6 @@ pub mod rooms;
 pub mod sync;
 pub mod whoami;
 
-use crate::config::ProfilePaths;
-use crate::error::{AppError, Result};
-use crate::matrix::PersistedClientSession;
-
-/// Loads a profile's session metadata, distinguishing a profile that was
-/// never created from one whose session file is missing.
-pub(crate) fn load_profile_session(profile: &ProfilePaths) -> Result<PersistedClientSession> {
-    if !profile.dir.is_dir() {
-        return Err(AppError::ProfileNotFound {
-            profile: profile.name.clone(),
-            path: profile.dir.clone(),
-        });
-    }
-    PersistedClientSession::load(&profile.session_file, &profile.name)
-}
-
 /// Makes text from the homeserver (room names, IDs) safe to print on one
 /// line: control characters, which could drive the terminal (ANSI escape
 /// sequences start with ESC), and bidirectional overrides, which can make
@@ -47,7 +31,11 @@ fn is_unsafe(c: char) -> bool {
     c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// An error and its causes on one line: `outer: cause: root cause`.
+/// An error and its causes, `outer: cause: root cause`, safe to print.
+///
+/// Error messages can carry text from the homeserver (the reason a join or
+/// a message was refused, and response text in SDK errors), so they are
+/// filtered like any other remote text.
 pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
     let mut text = err.to_string();
     let mut source = err.source();
@@ -56,11 +44,45 @@ pub(crate) fn error_chain(err: &dyn std::error::Error) -> String {
         text.push_str(&cause.to_string());
         source = cause.source();
     }
-    text
+    printable_multiline(&text)
+}
+
+/// The report printed when a command fails: the error, then one
+/// `caused by:` line per source. Filtered like [`error_chain`].
+pub fn error_report(err: &dyn std::error::Error) -> String {
+    let mut text = format!("error: {err}");
+    let mut source = err.source();
+    while let Some(cause) = source {
+        text.push_str("\n  caused by: ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    printable_multiline(&text)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::error::AppError;
+    use matrix_sdk::ruma::owned_room_id;
+
+    #[test]
+    fn error_reports_filter_remote_text() {
+        let err = AppError::JoinRejected {
+            room: owned_room_id!("!r:x").into(),
+            reason: "M_FORBIDDEN: \u{1b}[2J\u{1b}]0;pwned\u{7}".to_owned(),
+            source: std::io::Error::other("cause with \u{1b}[31m escape").into(),
+        };
+        for text in [super::error_report(&err), super::error_chain(&err)] {
+            assert!(!text.contains('\u{1b}'), "{text:?}");
+            assert!(!text.contains('\u{7}'), "{text:?}");
+            assert!(text.contains("M_FORBIDDEN"), "{text:?}");
+            assert!(text.contains("cause with"), "{text:?}");
+        }
+        let report = super::error_report(&err);
+        assert!(report.starts_with("error: joining !r:x was refused"));
+        assert!(report.contains("\n  caused by: cause with"));
+    }
+
     #[test]
     fn printable_strips_control_characters() {
         assert_eq!(super::printable("Lobby"), "Lobby");

@@ -2,6 +2,7 @@
 //! layer and never touches Matrix SDK types directly.
 
 pub mod application;
+pub mod authentication;
 pub mod events;
 pub mod models;
 

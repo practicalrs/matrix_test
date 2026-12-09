@@ -79,19 +79,27 @@ pub struct ProfilePaths {
 
 impl ProfilePaths {
     /// Creates the profile directory (and its parents) with owner-only
-    /// permissions.
-    pub fn create_dirs(&self, app: &AppPaths) -> Result<()> {
-        for dir in [app.root(), &app.profiles_dir(), &self.dir, &self.sdk_store] {
+    /// permissions. The SDK store directory is not created.
+    pub fn create_profile_dir(&self, app: &AppPaths) -> Result<()> {
+        for dir in [app.root(), &app.profiles_dir(), &self.dir] {
             create_private_dir(dir)?;
         }
         Ok(())
+    }
+
+    /// Like [`create_profile_dir`](Self::create_profile_dir), and also
+    /// creates the SDK store directory.
+    pub fn create_dirs(&self, app: &AppPaths) -> Result<()> {
+        self.create_profile_dir(app)?;
+        create_private_dir(&self.sdk_store)
     }
 }
 
 /// An exclusive, advisory lock on a profile, held until dropped.
 ///
-/// Only one process per profile may sync, join or log out at a time: two
-/// sync loops would race on the saved sync checkpoint. The OS releases the
+/// Only one process per profile may log in, sync, join, leave, send or log
+/// out at a time: two sync loops would race on the saved sync checkpoint,
+/// and two logins on the profile's SDK store. The OS releases the
 /// lock if the process dies, so a stale lock file is harmless.
 #[derive(Debug)]
 pub struct ProfileLock {

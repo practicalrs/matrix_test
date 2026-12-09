@@ -1,20 +1,47 @@
 # matrix-chat
 
-A small headless Matrix client in Rust, built on `matrix-sdk` 0.20.
+A small headless Matrix client in Rust, built on `matrix-sdk` 0.20. It is
+a development and learning project: a clear, tested baseline for studying
+the Matrix Rust SDK and Synapse, not a client for everyday use.
 
-- Phase 1 (`doc/phase1.md`): password login, a persistent encrypted SQLite
-  store, restoring the session after a restart, and logout.
-- Phase 2 (`doc/phase2.md`): synchronization with a saved checkpoint, room
-  discovery (joined, invited and left rooms), and joining rooms.
-- Phase 2.5 (`doc/phase2.5.md`): leaving rooms and rejecting invitations.
+What it does:
 
-There is no chat UI, and message contents are never shown.
+- **Authentication** (Phase 1): password login, multiple profiles, a
+  persistent encrypted SQLite store, session restoration in a new process,
+  `whoami` and logout.
+- **Synchronization** (Phase 2): initial, one-shot and continuous sync,
+  with a checkpoint saved after each processed response.
+- **Rooms** (Phases 2 and 2.5): list joined, invited and left rooms; show
+  one room; join by room ID or alias; leave rooms and reject invitations.
+- **Messages** (Phase 3): page through history, send plain text, watch a
+  room for new messages, in encrypted and unencrypted rooms.
+- **Type safety** (Phase 2.6): Ruma identifiers and validated newtypes at
+  every boundary.
+- **Review and polish** (Phase 3.1): see `docs/`.
+
+Phase specifications are in `doc/`. Technical documentation is in `docs/`:
+
+| Document | Contents |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | Components, layers, lifecycles, tasks and channels, persistence, crash behavior |
+| [docs/sdk-responsibilities.md](docs/sdk-responsibilities.md) | What the application, the SDK and the protocol each do |
+| [docs/security-review.md](docs/security-review.md) | Security findings and limitations |
+| [docs/known-limitations.md](docs/known-limitations.md) | What the client does not do |
+| [docs/audit-phase3.1.md](docs/audit-phase3.1.md) | The Phase 3.1 audit and what changed |
+
+## Prerequisites
+
+- Stable Rust (edition 2024; tested with Rust 1.100).
+- For the live tests and real use: a Matrix homeserver. The repository's
+  `docker-compose.yml` runs Synapse with PostgreSQL. It needs Docker and a
+  `.env` file with `POSTGRES_PASSWORD=...`.
 
 ## Build
 
 ```bash
 cargo build            # binary: target/debug/matrix-chat
-cargo test             # unit tests (live tests skip themselves)
+cargo test             # unit and offline tests; live tests are listed as ignored
+cargo fmt --check && cargo clippy --all-targets -- -D warnings
 ```
 
 SQLite is compiled in (`matrix-sdk/bundled-sqlite`), so no system
@@ -26,6 +53,21 @@ SQLite is compiled in (`matrix-sdk/bundled-sqlite`), so no system
 name `matrix.localhost`. The homeserver URL and the server name are different
 things: `--homeserver` takes the URL, and `--user` takes either a localpart
 (`alice`) or a full user ID (`@alice:matrix.localhost`).
+
+Create test users with Synapse's own tool:
+
+```bash
+docker compose exec synapse register_new_matrix_user http://localhost:8008 -c /data/homeserver.yaml
+```
+
+## Profiles
+
+Every command takes `--profile NAME` (default `default`). A profile is one
+logged-in device with its own session file, SDK store and sync checkpoint.
+Profiles share nothing, so `alice` and `bob` can run side by side. A
+profile name may contain ASCII letters, digits, `-` and `_` (at most 64
+characters). `--data-dir DIR` replaces the platform data directory
+(`~/.local/share/matrix-chat` on Linux).
 
 ## Usage
 
@@ -76,11 +118,33 @@ cargo run -- --profile alice rooms leave '!new' --include-predecessors
 Only room IDs are accepted, not aliases. They are parsed with ruma's
 `RoomId` and kept exactly as typed: no server name is added or removed.
 
-`--homeserver` defaults to `http://localhost:8008`. `--profile` defaults to
-`default`. `--data-dir DIR` overrides the data directory.
+`login --homeserver` defaults to `http://localhost:8008`.
 
 Logs go to stderr. By default only this app's warnings are shown. Set
 `RUST_LOG=info` (or `debug`) for lifecycle logs.
+
+### Messages
+
+```bash
+# One page of history, oldest first (default 20 events, at most 100)
+cargo run -- --profile alice messages history --room '!roomid:matrix.localhost'
+# Older messages: pass the "Next page token" printed by the previous call
+cargo run -- --profile alice messages history --room '!roomid' --limit 50 --from 't47429-...'
+cargo run -- --profile alice messages history --room '!roomid' --event-ids
+
+# Send plain text, exactly as given (line breaks included); sent once, never retried
+cargo run -- --profile alice messages send --room '!roomid' --body 'Hello Bob!'
+
+# Print new messages as they arrive, until Ctrl+C (run `sync once` first)
+cargo run -- --profile alice messages watch --room '!roomid'
+```
+
+Only joined rooms can be read or written. Message text from others is
+filtered before printing: control characters, including terminal escape
+sequences, and bidirectional overrides are replaced with `�`. Messages the
+device cannot decrypt show as `[unable to decrypt]`. A failed send says
+whether the message was rejected, not sent, or **may** have been sent; in
+the last case, check the history before sending it again.
 
 ## Data layout
 
@@ -89,7 +153,7 @@ Under the platform data directory (`~/.local/share/matrix-chat` on Linux):
 ```text
 profiles/<profile>/session.json   # 0600: homeserver URL, store path, store passphrase, Matrix session
 profiles/<profile>/sdk-store/     # SQLite stores, encrypted with the passphrase
-profiles/<profile>/lock           # advisory lock, held by sync/join/leave/logout
+profiles/<profile>/lock           # advisory lock, held by every command that writes
 ```
 
 Directories are created with mode 0700. `session.json` is written atomically
@@ -137,11 +201,13 @@ but before the checkpoint was written, the next run sends the older token
 and gets some events again. The SDK handles events it has already seen;
 the app does not claim exactly-once delivery.
 
-**One process per profile.** `sync once`, `sync watch`, `rooms join`,
-`rooms leave` and `logout` take an exclusive lock on `profiles/<profile>/lock`, so a second
-writer fails with "profile is in use". `rooms list` and `rooms show` only
-read, so they still work while `sync watch` runs. Profiles do not share
-anything, so Alice and Bob can sync at the same time.
+**One process per profile.** `login`, `logout`, `sync once`, `sync watch`,
+`rooms join`, `rooms leave` and the `messages` commands take an exclusive
+lock on `profiles/<profile>/lock`, so a second writer fails with "profile
+is in use". `rooms list`, `rooms show` and `whoami` only read, so they
+still work while `sync watch` runs (see
+[known limitations](docs/known-limitations.md) about sharing the SDK store).
+Profiles do not share anything, so Alice and Bob can sync at the same time.
 
 ## How leaving works
 
@@ -209,69 +275,69 @@ removed Alice from "P25 Victim". So the app:
 
 The app does not send its own `/leave` request to get around this.
 
-## Optional live tests
+## Integration tests (live Synapse)
+
+The tests in `tests/live_homeserver.rs` run against a real homeserver.
+They are marked `#[ignore]`, so a plain `cargo test` lists them as ignored
+rather than passing them silently. To run them, give two accounts:
 
 ```bash
-MATRIX_HOMESERVER=http://localhost:8008 MATRIX_USERNAME=alice MATRIX_PASSWORD=... \
-    cargo test --test live_homeserver
+MATRIX_HOMESERVER=http://localhost:8008 \
+MATRIX_USERNAME=alice MATRIX_PASSWORD=... \
+MATRIX_SECOND_USERNAME=bob MATRIX_SECOND_PASSWORD=... \
+    cargo test --test live_homeserver -- --ignored --test-threads=1
 ```
 
-These tests log in with the given account (creating and then removing a
-device), restore the session from disk, check it against `/whoami`, log out,
-and check that a wrong password leaves no session behind.
+Run explicitly without these variables, they fail with a message instead
+of skipping. They never touch your real profiles: each test uses a
+temporary data directory and fresh devices, which it logs out at the end.
 
-## Known limitations (development only)
+- `login_restore_logout`: login, restore in a new client, `/whoami`,
+  `whoami` report, logout and cleanup.
+- `wrong_password_leaves_no_session`: a failed login leaves nothing on
+  disk.
+- `two_users_rooms_and_messages`: initial and incremental sync, session
+  restoration with its checkpoint, invitations and room listing, rejecting
+  an invitation, joining, paginated history, decrypted history in an
+  encrypted room, sending, live receive of an encrypted message (exactly
+  once, with nothing replayed from before the checkpoint), leaving, and
+  refusing to leave twice. The second account sets the scene through the
+  SDK directly (creating rooms, inviting, sending). The rooms remain on
+  the server afterwards, left by both users.
 
-- The access token and store passphrase are kept in a plain JSON file,
-  protected only by file permissions. The code that stores them is
-  isolated in `src/matrix/session.rs` so it can be replaced by an OS keyring.
-- The password is held in an ordinary `String` and is not zeroed after use.
-- `RUST_LOG=trace` turns on the SDK's own very detailed logging, which this
-  app does not control. Don't share trace logs.
-- Refresh tokens are not requested, so a token that changes is never written
-  back to disk.
-- If the server-side logout fails (for example, the token was already
-  revoked), local data is kept. Delete `profiles/<profile>/` by hand to
-  discard it.
-- **Encryption state is often `unknown`.** The SDK only marks a room
-  encrypted or unencrypted once it has seen the room's encryption state, and
-  plain sync never confirms "not encrypted". `rooms list` shows only local
-  state, so unencrypted rooms usually show `unknown` there. For a joined
-  room, `rooms show` asks the homeserver through
-  `Room::latest_encryption_state` and saves the answer. Right after
-  `rooms join` the state may still be `unknown`; `rooms show` resolves it.
-- **Connection status is coarse.** During retries the SDK reports nothing,
-  so `sync watch` can't say "reconnecting". It prints `Connected` after the
-  first successful response and `Disconnected` when it gives up.
-- **Changes are found by comparing room lists.** After each response that
-  touches a room, `sync watch` compares the room list (ID, name, membership,
-  encryption) with the previous one. Changes that don't affect these
-  fields are not reported.
-- **Sync tokens are removed from logs and errors.** Every log line, the
-  SDK's own HTTP logs included, has the `since=` value replaced with
-  `<redacted>`. `RUST_LOG=trace` may still show other SDK internals.
-- **Tested outage.** Docker was not available here, so the outage was
-  simulated with a TCP proxy that was stopped and restarted. `sync watch`
-  rode out a 20-second outage through SDK retries, then received an
-  invitation sent during the outage. With the homeserver down, `sync once`
-  fails in about a second with "homeserver ... is unreachable".
-- **A forged predecessor blocks a plain rejection.** The app can't reject
-  such an invitation without also leaving the claimed predecessor, because
-  `Room::leave()` always walks the chain. Leave the predecessor first and
-  then reject the invitation, or accept that both are left with
-  `--include-predecessors`.
-- **The SDK treats `M_FORBIDDEN` on `/leave` as "already left".** It marks
-  the room left locally and returns `Ok`. If the server still considers
-  the user a member, local state is wrong until a sync reports otherwise.
-  When the follow-up sync brings back the old membership, the command
-  fails with "still `joined`". A server that sends nothing for the room
-  can't be detected.
-- **Some cases were not tested live.** Rate limiting maps to "rate-limiting
-  requests" after the SDK's own retries. A cyclic predecessor chain can't
-  be created on a single Synapse, because room IDs are assigned by the
-  server. These cases are handled in code but were not exercised.
-- **Tested outage (Phase 2.5).** Docker was not accessible here. Alice's
-  homeserver URL was pointed first at a closed port, where the leave failed
-  with "unreachable" and the server still showed `join`. It was then
-  pointed at a proxy that failed `/sync` once the leave was through, which
-  produced "Leave operation: successful / Synchronization: failed".
+Synapse rate-limits logins (by default a burst of 5, then about one every
+5 minutes). One run logs in 4 times; back-to-back runs wait for 429
+responses to clear.
+
+## Known limitations
+
+Development only. The main points:
+
+- The access token and store passphrase are in a plain JSON file,
+  protected only by file permissions. The password is not zeroized.
+- `RUST_LOG=trace` turns on the SDK's own very detailed logging. Don't
+  share trace logs. Sync tokens are always removed from logs.
+- Delivery from `messages watch` is at least once. Sending is one attempt,
+  never retried. There is no message cache, send queue or device
+  verification.
+- **Encryption state is often `unknown`** in `rooms list`. `rooms show`
+  asks the homeserver for a joined room.
+
+The full list is in [docs/known-limitations.md](docs/known-limitations.md),
+and security notes are in [docs/security-review.md](docs/security-review.md).
+
+### Notes from earlier manual testing
+
+- **Tested outage (Phase 2).** Docker was not available, so the outage
+  was simulated with a TCP proxy that was stopped and restarted.
+  `sync watch` rode out a 20-second outage through SDK retries, then
+  received an invitation sent during the outage. With the homeserver down,
+  `sync once` fails in about a second with "homeserver ... is unreachable".
+- **Tested outage (Phase 2.5).** Alice's homeserver URL was pointed first
+  at a closed port, where the leave failed with "unreachable" and the
+  server still showed `join`. It was then pointed at a proxy that failed
+  `/sync` once the leave was through, which produced "Leave operation:
+  successful / Synchronization: failed".
+- **Not tested live:** rate limiting on leave or send (it maps to
+  "rate-limiting requests" after the SDK's own retries), and cyclic
+  predecessor chains (a single Synapse assigns room IDs itself).

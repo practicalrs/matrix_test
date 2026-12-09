@@ -1,10 +1,14 @@
 //! Password login and logout through the Matrix SDK.
 
+use std::time::Instant;
+
 use matrix_sdk::Client;
 use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::ruma::UserId;
 use matrix_sdk::ruma::api::error::ErrorKind;
 
-use crate::domain::LoginIdentifier;
+use super::synchronization::is_network_error;
+use crate::domain::{AccessTokenStatus, LoginIdentifier};
 use crate::error::{AppError, Result};
 
 pub const DEVICE_DISPLAY_NAME: &str = "matrix-chat development";
@@ -19,6 +23,7 @@ pub async fn login_with_password(
     password: &str,
 ) -> Result<MatrixSession> {
     tracing::info!(user = %user, "authentication started");
+    let started = Instant::now();
     let auth = client.matrix_auth();
     auth.login_username(user.as_str(), password)
         .initial_device_display_name(DEVICE_DISPLAY_NAME)
@@ -27,17 +32,11 @@ pub async fn login_with_password(
         .map_err(|e| match e.client_api_error_kind() {
             Some(ErrorKind::Forbidden) => AppError::InvalidCredentials,
             Some(_) => AppError::Authentication(Box::new(e)),
-            None => match &e {
-                matrix_sdk::Error::Http(http)
-                    if matches!(**http, matrix_sdk::HttpError::Reqwest(_)) =>
-                {
-                    AppError::HomeserverUnreachable {
-                        url: client.homeserver(),
-                        source: Box::new(e),
-                    }
-                }
-                _ => AppError::Authentication(Box::new(e)),
+            None if is_network_error(&e) => AppError::HomeserverUnreachable {
+                url: client.homeserver(),
+                source: Box::new(e),
             },
+            None => AppError::Authentication(Box::new(e)),
         })?;
 
     let session = auth.session().ok_or_else(|| {
@@ -46,6 +45,7 @@ pub async fn login_with_password(
     tracing::info!(
         user_id = %session.meta.user_id,
         device_id = %session.meta.device_id,
+        duration_ms = started.elapsed().as_millis(),
         "authentication successful"
     );
     Ok(session)
@@ -55,4 +55,27 @@ pub async fn login_with_password(
 pub async fn logout(client: &Client) -> std::result::Result<(), matrix_sdk::HttpError> {
     client.matrix_auth().logout().await?;
     Ok(())
+}
+
+/// Asks the homeserver who the client's access token belongs to.
+///
+/// Never fails: a failed check is reported as
+/// [`AccessTokenStatus::Unverified`] and its cause is logged.
+pub async fn check_access_token(client: &Client, expected: &UserId) -> AccessTokenStatus {
+    match client.whoami().await {
+        Ok(response) if response.user_id == expected => AccessTokenStatus::Accepted,
+        Ok(response) => AccessTokenStatus::DifferentUser(response.user_id),
+        Err(e)
+            if matches!(
+                e.client_api_error_kind(),
+                Some(ErrorKind::UnknownToken { .. })
+            ) =>
+        {
+            AccessTokenStatus::Rejected
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not verify session with homeserver");
+            AccessTokenStatus::Unverified
+        }
+    }
 }

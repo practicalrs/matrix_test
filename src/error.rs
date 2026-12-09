@@ -10,7 +10,7 @@ use matrix_sdk::ruma::{OwnedRoomId, OwnedRoomOrAliasId, OwnedUserId};
 use thiserror::Error;
 use url::Url;
 
-use crate::domain::{HomeserverUrl, ProfileName, RoomMembership, SyncTokenError};
+use crate::domain::{HomeserverUrl, PredecessorRoom, ProfileName, RoomMembership, SyncTokenError};
 
 pub type Result<T, E = AppError> = std::result::Result<T, E>;
 
@@ -58,7 +58,11 @@ pub enum AppError {
     )]
     AlreadyLoggedIn { profile: ProfileName },
 
-    #[error("session metadata in {} is malformed; the profile must be logged in again", path.display())]
+    #[error(
+        "session metadata in {} is malformed. To start over, delete the profile directory ({}) and log in again; the old device stays registered on the homeserver",
+        path.display(),
+        path.parent().map_or_else(|| path.display(), |dir| dir.display())
+    )]
     SessionMalformed {
         path: PathBuf,
         #[source]
@@ -66,7 +70,7 @@ pub enum AppError {
     },
 
     #[error(
-        "session metadata in {} has unsupported version {found} (expected {expected})",
+        "session metadata in {} has unsupported version {found} (expected {expected}); it was probably written by a newer matrix-chat. Use that version, or delete the profile directory and log in again",
         path.display()
     )]
     UnsupportedSessionVersion {
@@ -205,12 +209,13 @@ pub enum AppError {
     },
 
     #[error(
-        "leaving {room} would also leave its predecessor room(s), because the SDK leaves the whole upgrade chain:\n{rooms}\nNothing was left. Re-run with --include-predecessors to leave them all"
+        "leaving {room} would also leave its predecessor room(s), because the SDK leaves the whole upgrade chain:\n{}\nNothing was left. Re-run with --include-predecessors to leave them all",
+        describe_predecessors(.rooms)
     )]
     PredecessorsWouldBeLeft {
         room: OwnedRoomId,
-        /// Preformatted list of the affected rooms, one per line.
-        rooms: String,
+        /// The predecessors the SDK would also leave.
+        rooms: Vec<PredecessorRoom>,
     },
 
     #[error(
@@ -303,6 +308,26 @@ pub enum AppError {
 
     #[error("message delivery stopped: {0}")]
     MessageDelivery(&'static str),
+}
+
+/// One line per room, for [`AppError::PredecessorsWouldBeLeft`].
+fn describe_predecessors(rooms: &[PredecessorRoom]) -> String {
+    rooms
+        .iter()
+        .map(|p| {
+            format!(
+                "  {} ({}, {})",
+                p.room_id,
+                p.membership,
+                if p.confirmed_by_tombstone {
+                    "upgrade confirmed by its tombstone"
+                } else {
+                    "NOT confirmed by a tombstone: only the newer room's creator claims it"
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl AppError {

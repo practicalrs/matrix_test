@@ -4,13 +4,14 @@
 //! `join` and `leave`, which call the homeserver through the SDK.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName, RoomId, RoomOrAliasId};
 use matrix_sdk::{Client, Room, RoomState};
 
-use crate::app::models::{
+use crate::domain::{
     EncryptionState, LeavePlan, PredecessorRoom, RoomDisplayName, RoomFilter, RoomMembership,
     RoomSummary,
 };
@@ -28,13 +29,7 @@ pub async fn list(client: &Client, filter: RoomFilter) -> Vec<RoomSummary> {
     for room in &rooms {
         out.push(summarize(room).await);
     }
-    out.sort_by(|a, b| {
-        a.display_name
-            .as_str()
-            .to_lowercase()
-            .cmp(&b.display_name.as_str().to_lowercase())
-            .then_with(|| a.room_id.cmp(&b.room_id))
-    });
+    out.sort_by_cached_key(|r| (r.display_name.as_str().to_lowercase(), r.room_id.clone()));
     out
 }
 
@@ -105,7 +100,8 @@ fn display_name(name: matrix_sdk::RoomDisplayName, room_id: &RoomId) -> RoomDisp
     }
 }
 
-fn membership(state: RoomState) -> RoomMembership {
+/// The SDK's room state as the application's membership.
+pub(crate) fn membership(state: RoomState) -> RoomMembership {
     match state {
         RoomState::Joined => RoomMembership::Joined,
         RoomState::Invited => RoomMembership::Invited,
@@ -155,11 +151,16 @@ pub async fn join(
     via: &[OwnedServerName],
 ) -> Result<OwnedRoomId> {
     tracing::info!(room = %target, "joining room");
+    let started = Instant::now();
     let room = client
         .join_room_by_id_or_alias(target, via)
         .await
         .map_err(|e| map_join_error(e, target, client.homeserver()))?;
-    tracing::info!(room_id = %room.room_id(), "room joined");
+    tracing::info!(
+        room_id = %room.room_id(),
+        duration_ms = started.elapsed().as_millis(),
+        "room joined"
+    );
     Ok(room.room_id().to_owned())
 }
 
@@ -257,13 +258,23 @@ pub async fn leave(client: &Client, room_id: &RoomId) -> Result<()> {
         });
     }
     tracing::info!(room_id = %room_id, "leave operation started");
+    let started = Instant::now();
     match room.leave().await {
         Ok(()) => {
-            tracing::info!(room_id = %room_id, "leave operation succeeded");
+            tracing::info!(
+                room_id = %room_id,
+                duration_ms = started.elapsed().as_millis(),
+                "leave operation succeeded"
+            );
             Ok(())
         }
         Err(e) => {
-            tracing::warn!(room_id = %room_id, error = %e, "leave operation failed");
+            tracing::warn!(
+                room_id = %room_id,
+                duration_ms = started.elapsed().as_millis(),
+                error = %e,
+                "leave operation failed"
+            );
             Err(map_leave_error(e, room_id, client.homeserver()))
         }
     }
@@ -291,6 +302,7 @@ fn map_leave_error(e: matrix_sdk::Error, room_id: &RoomId, homeserver: url::Url)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matrix::test_support::{api_error, offline_client};
     use matrix_sdk::RoomDisplayName as Sdk;
     use matrix_sdk::ruma::room_id;
 
@@ -326,14 +338,51 @@ mod tests {
         assert_eq!(membership(RoomState::Knocked), RoomMembership::Knocked);
     }
 
-    /// A client with an in-memory store and no session; it never contacts
-    /// the homeserver in these tests.
-    async fn offline_client() -> Client {
-        Client::builder()
-            .homeserver_url("http://localhost:9")
-            .build()
-            .await
-            .unwrap()
+    #[tokio::test]
+    async fn join_errors_are_classified() {
+        let client = offline_client().await;
+        let target = <&RoomOrAliasId>::try_from("#lobby:matrix.localhost").unwrap();
+        let map = |status, code, msg| {
+            map_join_error(api_error(status, code, msg), target, client.homeserver())
+        };
+        assert!(matches!(
+            map(404, "M_NOT_FOUND", "Room alias not found"),
+            AppError::RoomNotFound { room, .. } if room == target
+        ));
+        match map(403, "M_FORBIDDEN", "You are not invited to this room.") {
+            AppError::JoinRejected { reason, .. } => {
+                assert!(reason.contains("not invited"), "{reason}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            map(401, "M_UNKNOWN_TOKEN", "Invalid access token"),
+            AppError::SessionRejected(_)
+        ));
+        assert!(matches!(
+            map(500, "M_UNKNOWN", "Internal server error"),
+            AppError::Join { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn leave_errors_are_classified() {
+        let client = offline_client().await;
+        let id = room_id!("!r:matrix.localhost");
+        let map =
+            |status, code| map_leave_error(api_error(status, code, "x"), id, client.homeserver());
+        assert!(matches!(
+            map(429, "M_LIMIT_EXCEEDED"),
+            AppError::RateLimited(_)
+        ));
+        assert!(matches!(
+            map(401, "M_UNKNOWN_TOKEN"),
+            AppError::SessionRejected(_)
+        ));
+        assert!(matches!(
+            map(500, "M_UNKNOWN"),
+            AppError::Leave { room, .. } if room == id
+        ));
     }
 
     const IDS: [&str; 2] = [

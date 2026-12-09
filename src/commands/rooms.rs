@@ -72,7 +72,8 @@ pub async fn join(profile: &ProfilePaths, args: &RoomsJoinArgs) -> Result<()> {
     print_room(&outcome.room);
     if let Some(e) = outcome.sync_error {
         eprintln!(
-            "warning: the follow-up sync failed ({e}); run `matrix-chat --profile {} sync once` to refresh local state",
+            "warning: the follow-up sync failed ({}); run `matrix-chat --profile {} sync once` to refresh local state",
+            error_chain(&e),
             app.profile_name()
         );
     }

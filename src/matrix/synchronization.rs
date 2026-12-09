@@ -13,8 +13,7 @@ use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::sync::SyncResponse;
 use matrix_sdk::{Client, LoopCtrl};
 
-use crate::app::models::RoomCounts;
-use crate::domain::{ProfileName, SyncToken};
+use crate::domain::{ProfileName, RoomCounts, SyncToken};
 use crate::error::{AppError, Result};
 
 /// Sync settings starting from `token`, or a full initial sync if `None`.
@@ -221,6 +220,38 @@ mod tests {
         assert_eq!(redact_sync_token("x?since=abc"), "x?since=<redacted>");
         assert_eq!(redact_sync_token("x?since=abc)"), "x?since=<redacted>)");
         assert_eq!(redact_sync_token("no token here"), "no token here");
+    }
+
+    #[tokio::test]
+    async fn sync_errors_are_classified() {
+        use crate::matrix::test_support::{api_error, offline_client};
+        let client = offline_client().await;
+        let profile = ProfileName::try_from("alice").unwrap();
+        let ctx = SyncContext { profile: &profile };
+        let map = |status, code, used_token| {
+            map_sync_error(
+                api_error(status, code, "Invalid stream token"),
+                used_token,
+                &client,
+                &ctx,
+            )
+        };
+        assert!(matches!(
+            map(401, "M_UNKNOWN_TOKEN", true),
+            AppError::SessionRejected(_)
+        ));
+        // Synapse's answer to an unusable `since` token.
+        assert!(matches!(
+            map(400, "M_UNKNOWN", true),
+            AppError::SyncCheckpointRejected { .. }
+        ));
+        assert!(matches!(
+            map(400, "M_INVALID_PARAM", true),
+            AppError::SyncCheckpointRejected { .. }
+        ));
+        // Without a token the checkpoint cannot be to blame.
+        assert!(matches!(map(400, "M_UNKNOWN", false), AppError::Sync(_)));
+        assert!(matches!(map(500, "M_UNKNOWN", true), AppError::Sync(_)));
     }
 
     #[test]

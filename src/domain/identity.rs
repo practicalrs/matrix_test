@@ -68,6 +68,21 @@ impl fmt::Display for LoginIdentifier {
     }
 }
 
+/// What the homeserver said when asked who a restored access token belongs
+/// to (`/account/whoami`). A restored session is built from local data
+/// alone, so this is the only check that the token still works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessTokenStatus {
+    /// The token is valid and belongs to the saved user.
+    Accepted,
+    /// The token is valid but the homeserver names another user.
+    DifferentUser(OwnedUserId),
+    /// The homeserver rejected the token (`M_UNKNOWN_TOKEN`).
+    Rejected,
+    /// The check itself failed (network, server error); details are logged.
+    Unverified,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

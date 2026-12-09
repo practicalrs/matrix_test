@@ -1,7 +1,7 @@
 //! Building `matrix_sdk::Client`s backed by a persistent SQLite store.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::store::RoomLoadSettings;
@@ -106,6 +106,7 @@ impl MatrixClientFactory {
         persisted: &PersistedClientSession,
         retry: RetryPolicy,
     ) -> Result<Client> {
+        let started = Instant::now();
         let client = Self::build_with(
             &persisted.homeserver_url,
             &persisted.sdk_store_path,
@@ -148,7 +149,12 @@ impl MatrixClientFactory {
             tracing::warn!("encryption setup is still running; continuing without it");
         }
 
-        tracing::info!(user_id = %expected, "session restoration successful");
+        tracing::info!(
+            user_id = %expected,
+            device_id = %persisted.matrix_session.meta.device_id,
+            duration_ms = started.elapsed().as_millis(),
+            "session restoration successful"
+        );
         Ok(client)
     }
 }

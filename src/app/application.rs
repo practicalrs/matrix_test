@@ -4,17 +4,18 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use matrix_sdk::Client;
 use matrix_sdk::ruma::{OwnedRoomId, OwnedServerName, RoomId, RoomOrAliasId, UserId};
 
+use super::authentication::load_profile_session;
 use super::events::{AppEvent, ConnectionState, diff_rooms};
 use super::models::{
     LeaveOutcome, LeavePlan, LeaveRoomResult, PredecessorLeaveOutcome, RoomCounts, RoomFilter,
     RoomMembership, RoomSummary, SyncSummary,
 };
 use super::models::{MessageBody, MessageLimit, MessagePage, MessagePaginationToken, SentMessage};
-use crate::commands::load_profile_session;
 use crate::config::{ProfileLock, ProfilePaths};
 use crate::domain::{ProfileName, SyncMode, SyncToken};
 use crate::error::{AppError, Result};
@@ -123,13 +124,21 @@ impl Application {
             "synchronization started"
         );
 
+        let started = Instant::now();
         let response = synchronization::sync_once(&self.client, token, &self.sync_context())
             .await
             // The error is returned to the caller, which reports it.
-            .inspect_err(|e| tracing::info!(error = %e, "synchronization failed"))?;
+            .inspect_err(|e| {
+                tracing::info!(
+                    duration_ms = started.elapsed().as_millis(),
+                    error = %e,
+                    "synchronization failed"
+                )
+            })?;
         let rooms_in_response = synchronization::response_room_counts(&response);
         tracing::info!(
             rooms_updated = rooms_in_response.total(),
+            duration_ms = started.elapsed().as_millis(),
             "synchronization completed"
         );
 
@@ -509,27 +518,10 @@ impl Application {
             }
         }
 
-        let affected: Vec<_> = plan.affected_predecessors().collect();
-        if !affected.is_empty() && predecessors == Predecessors::Refuse {
-            let rooms = affected
-                .iter()
-                .map(|p| {
-                    format!(
-                        "  {} ({}, {})",
-                        p.room_id,
-                        p.membership,
-                        if p.confirmed_by_tombstone {
-                            "upgrade confirmed by its tombstone"
-                        } else {
-                            "NOT confirmed by a tombstone: only the newer room's creator claims it"
-                        }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+        if predecessors == Predecessors::Refuse && plan.affected_predecessors().next().is_some() {
             return Err(AppError::PredecessorsWouldBeLeft {
                 room: plan.room_id.clone(),
-                rooms,
+                rooms: plan.affected_predecessors().cloned().collect(),
             });
         }
         Ok(plan)

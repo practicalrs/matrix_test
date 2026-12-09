@@ -6,8 +6,8 @@
 //! module only reads what the SDK reports about each event.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::deserialized_responses::{EncryptionInfo, TimelineEvent, TimelineEventKind};
@@ -26,10 +26,11 @@ use matrix_sdk::ruma::{RoomId, TransactionId, UInt};
 use matrix_sdk::{Client, Room, RoomState};
 use tokio::sync::{mpsc, watch};
 
+use super::rooms::membership;
 use super::synchronization::is_network_error;
 use crate::domain::{
     ChatMessage, MessageBody, MessageEncryptionState, MessageKind, MessageLimit, MessagePage,
-    MessagePaginationToken, MessageTimestamp, ProfileName, RoomMembership, SendStatus, SentMessage,
+    MessagePaginationToken, MessageTimestamp, ProfileName, SendStatus, SentMessage,
 };
 use crate::error::{AppError, Result};
 
@@ -55,17 +56,13 @@ fn joined_room(client: &Client, room_id: &RoomId, profile: &ProfileName) -> Resu
             room: room_id.to_owned(),
             profile: profile.clone(),
         })?;
-    let membership = match room.state() {
-        RoomState::Joined => return Ok(room),
-        RoomState::Invited => RoomMembership::Invited,
-        RoomState::Left => RoomMembership::Left,
-        RoomState::Knocked => RoomMembership::Knocked,
-        RoomState::Banned => RoomMembership::Banned,
-    };
-    Err(AppError::RoomNotJoined {
-        room: room_id.to_owned(),
-        membership,
-    })
+    match room.state() {
+        RoomState::Joined => Ok(room),
+        state => Err(AppError::RoomNotJoined {
+            room: room_id.to_owned(),
+            membership: membership(state),
+        }),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -99,6 +96,7 @@ pub async fn history(
     options.filter = filter;
 
     tracing::info!(room_id = %room_id, limit = limit.get(), continued = from.is_some(), "history request started");
+    let started = Instant::now();
     let response = room
         .messages(options)
         .await
@@ -112,6 +110,7 @@ pub async fn history(
         messages = page.messages.len(),
         skipped = page.skipped_events,
         more = page.next_page.is_some(),
+        duration_ms = started.elapsed().as_millis(),
         "history request completed"
     );
     Ok(page)
@@ -259,6 +258,7 @@ pub async fn send_text(
     let content = RoomMessageEventContent::text_plain(body.into_string());
 
     tracing::info!(room_id = %room_id, transaction_id = %txn_id, "message send started");
+    let started = Instant::now();
     let result = room
         .send(content)
         .with_transaction_id(txn_id.clone())
@@ -273,6 +273,7 @@ pub async fn send_text(
                 transaction_id = %txn_id,
                 event_id = %event_id,
                 encrypted = sent.encryption_info.is_some(),
+                duration_ms = started.elapsed().as_millis(),
                 "message send completed"
             );
             Ok(SentMessage {
@@ -285,7 +286,13 @@ pub async fn send_text(
         Err(e) => {
             let err = map_send_error(e, room_id, profile, client);
             // The error is returned to the caller, which reports it.
-            tracing::info!(room_id = %room_id, transaction_id = %txn_id, error = %err, "message send failed");
+            tracing::info!(
+                room_id = %room_id,
+                transaction_id = %txn_id,
+                duration_ms = started.elapsed().as_millis(),
+                error = %err,
+                "message send failed"
+            );
             Err(err)
         }
     }
@@ -460,7 +467,7 @@ impl MessageReceiver {
 pub struct DeliveryTracker {
     queued: Arc<AtomicU64>,
     processed: watch::Receiver<u64>,
-    failure: Arc<Mutex<Option<&'static str>>>,
+    failure: Arc<OnceLock<&'static str>>,
     _handlers: [EventHandlerDropGuard; 2],
 }
 
@@ -480,10 +487,7 @@ impl DeliveryTracker {
 
     /// The first delivery failure, if any.
     pub fn failure(&self) -> Option<AppError> {
-        self.failure
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(AppError::MessageDelivery)
+        self.failure.get().copied().map(AppError::MessageDelivery)
     }
 }
 
@@ -491,7 +495,8 @@ impl DeliveryTracker {
 struct Delivery {
     tx: mpsc::Sender<ChatMessage>,
     queued: Arc<AtomicU64>,
-    failure: Arc<Mutex<Option<&'static str>>>,
+    /// Set once, by the first failed delivery.
+    failure: Arc<OnceLock<&'static str>>,
 }
 
 impl Delivery {
@@ -507,10 +512,8 @@ impl Delivery {
             }
             Err(_) => {
                 tracing::error!(event_id = %event_id, "message receiver closed; event not delivered");
-                self.failure
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_or_insert("the message receiver was closed");
+                // Only the first failure is kept; a later one adds nothing.
+                let _ = self.failure.set("the message receiver was closed");
             }
         }
     }
@@ -532,7 +535,7 @@ pub fn subscribe(
     let delivery = Delivery {
         tx,
         queued: Arc::new(AtomicU64::new(0)),
-        failure: Arc::new(Mutex::new(None)),
+        failure: Arc::new(OnceLock::new()),
     };
 
     // `Room::add_event_handler` registers the handlers for this room only.
@@ -589,6 +592,7 @@ pub fn subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::matrix::test_support::api_error;
     use matrix_sdk::deserialized_responses::{
         TimelineEvent, UnableToDecryptInfo, UnableToDecryptReason,
     };
@@ -761,6 +765,102 @@ mod tests {
         );
         assert_eq!(page.messages.len(), 1);
         assert_eq!(page.skipped_events, 4);
+    }
+
+    #[test]
+    fn send_failures_distinguish_rejected_uncertain_and_not_sent() {
+        for (status, code) in [
+            (400, "M_BAD_JSON"),
+            (403, "M_FORBIDDEN"),
+            (413, "M_TOO_LARGE"),
+            (429, "M_LIMIT_EXCEEDED"),
+        ] {
+            assert_eq!(
+                classify_send_error(&api_error(status, code, "x")),
+                SendFailure::Rejected,
+                "{status} {code}"
+            );
+        }
+        // The server may have stored the event before failing.
+        for status in [408, 500, 502, 503, 504] {
+            assert_eq!(
+                classify_send_error(&api_error(status, "M_UNKNOWN", "x")),
+                SendFailure::Uncertain,
+                "{status}"
+            );
+        }
+        let local = matrix_sdk::Error::SerdeJson(serde_json::from_str::<u8>("x").unwrap_err());
+        assert!(matches!(
+            classify_send_error(&local),
+            SendFailure::NotSent(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_errors_map_to_user_guidance() {
+        use crate::matrix::test_support::offline_client;
+        let client = offline_client().await;
+        let room = room_id!("!r:matrix.localhost");
+        let profile = ProfileName::try_from("alice").unwrap();
+        let map = |e| map_send_error(e, room, &profile, &client);
+
+        match map(api_error(403, "M_FORBIDDEN", "User not in room")) {
+            AppError::MessageRejected { reason, .. } => {
+                assert!(reason.starts_with("permission denied"), "{reason}");
+                assert!(reason.contains("User not in room"), "{reason}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match map(api_error(429, "M_LIMIT_EXCEEDED", "Too many requests")) {
+            AppError::MessageRejected { reason, .. } => assert!(reason.contains("rate limited")),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            map(api_error(401, "M_UNKNOWN_TOKEN", "x")),
+            AppError::SessionRejected(_)
+        ));
+        let uncertain = map(api_error(502, "M_UNKNOWN", "Bad gateway"));
+        assert!(
+            matches!(uncertain, AppError::MessageSendUncertain { .. }),
+            "{uncertain:?}"
+        );
+        // The message tells the user not to resend blindly.
+        assert!(uncertain.to_string().contains("unknown whether"));
+    }
+
+    #[tokio::test]
+    async fn history_errors_are_classified() {
+        use crate::matrix::test_support::offline_client;
+        let client = offline_client().await;
+        let room = room_id!("!r:matrix.localhost");
+        let map = |status, code, used_token| {
+            map_history_error(api_error(status, code, "x"), room, used_token, &client)
+        };
+        assert!(matches!(
+            map(403, "M_FORBIDDEN", false),
+            AppError::HistoryForbidden { .. }
+        ));
+        assert!(matches!(
+            map(429, "M_LIMIT_EXCEEDED", false),
+            AppError::RateLimited(_)
+        ));
+        assert!(matches!(
+            map(401, "M_UNKNOWN_TOKEN", false),
+            AppError::SessionRejected(_)
+        ));
+        // A 400 is blamed on the pagination token only if one was sent.
+        assert!(matches!(
+            map(400, "M_INVALID_PARAM", true),
+            AppError::InvalidPaginationToken(_)
+        ));
+        assert!(matches!(
+            map(400, "M_UNKNOWN", true),
+            AppError::InvalidPaginationToken(_)
+        ));
+        assert!(matches!(
+            map(400, "M_INVALID_PARAM", false),
+            AppError::History { .. }
+        ));
     }
 
     #[test]

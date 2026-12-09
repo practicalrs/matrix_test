@@ -125,10 +125,137 @@ impl fmt::Display for LeaveRoomResult {
     }
 }
 
+/// Which rooms to list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoomFilter {
+    #[default]
+    All,
+    Joined,
+    Invited,
+    Left,
+}
+
+/// Room counts by membership, for summaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoomCounts {
+    pub joined: usize,
+    pub invited: usize,
+    pub left: usize,
+    pub other: usize,
+}
+
+impl RoomCounts {
+    pub fn of<'a>(rooms: impl IntoIterator<Item = &'a RoomSummary>) -> Self {
+        let mut counts = Self::default();
+        for room in rooms {
+            match room.membership {
+                RoomMembership::Joined => counts.joined += 1,
+                RoomMembership::Invited => counts.invited += 1,
+                RoomMembership::Left => counts.left += 1,
+                RoomMembership::Knocked | RoomMembership::Banned => counts.other += 1,
+            }
+        }
+        counts
+    }
+
+    pub fn total(&self) -> usize {
+        self.joined + self.invited + self.left + self.other
+    }
+}
+
+/// What `rooms leave` will do, worked out from local state before anything
+/// is sent to the homeserver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeavePlan {
+    pub room_id: OwnedRoomId,
+    /// `Joined` or `Invited`: other states are refused before a plan exists.
+    pub previous: RoomMembership,
+    /// The room's predecessor chain as known locally, nearest first.
+    pub predecessors: Vec<PredecessorRoom>,
+    /// Set if the chain continues into a room this client does not know.
+    /// The SDK stops there and does not leave it.
+    pub unknown_predecessor: Option<OwnedRoomId>,
+}
+
+impl LeavePlan {
+    /// Predecessors the SDK's leave operation will also try to leave.
+    pub fn affected_predecessors(&self) -> impl Iterator<Item = &PredecessorRoom> {
+        self.predecessors.iter().filter(|p| p.will_be_left())
+    }
+}
+
+/// A room named as a predecessor in its successor's `m.room.create` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredecessorRoom {
+    pub room_id: OwnedRoomId,
+    pub membership: RoomMembership,
+    /// True if this room's `m.room.tombstone` points at the next room in the
+    /// chain, so both rooms agree about the upgrade. False means the link
+    /// rests only on the successor's create event, which its creator chose.
+    pub confirmed_by_tombstone: bool,
+}
+
+impl PredecessorRoom {
+    /// The SDK leaves predecessors that are joined, invited or knocked.
+    pub fn will_be_left(&self) -> bool {
+        matches!(
+            self.membership,
+            RoomMembership::Joined | RoomMembership::Invited | RoomMembership::Knocked
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use matrix_sdk::ruma::room_id;
+
+    fn predecessor(id: &str, membership: RoomMembership) -> PredecessorRoom {
+        PredecessorRoom {
+            room_id: RoomId::parse(id).unwrap(),
+            membership,
+            confirmed_by_tombstone: true,
+        }
+    }
+
+    #[test]
+    fn affected_predecessors_match_what_the_sdk_leaves() {
+        let plan = LeavePlan {
+            room_id: room_id!("!new").to_owned(),
+            previous: RoomMembership::Joined,
+            predecessors: vec![
+                predecessor("!a", RoomMembership::Joined),
+                predecessor("!b", RoomMembership::Left),
+                predecessor("!c", RoomMembership::Invited),
+                predecessor("!d", RoomMembership::Banned),
+                predecessor("!e", RoomMembership::Knocked),
+            ],
+            unknown_predecessor: None,
+        };
+        let ids: Vec<_> = plan
+            .affected_predecessors()
+            .map(|p| p.room_id.as_str())
+            .collect();
+        assert_eq!(ids, ["!a", "!c", "!e"]);
+    }
+
+    #[test]
+    fn banned_and_knocked_are_counted_as_other() {
+        let room = |membership| RoomSummary {
+            room_id: room_id!("!r").to_owned(),
+            display_name: RoomDisplayName::fallback(room_id!("!r")),
+            membership,
+            encryption: EncryptionState::Unknown,
+        };
+        let rooms = [
+            room(RoomMembership::Joined),
+            room(RoomMembership::Banned),
+            room(RoomMembership::Knocked),
+        ];
+        let counts = RoomCounts::of(&rooms);
+        assert_eq!((counts.joined, counts.other), (1, 2));
+        assert_eq!(counts.total(), 3);
+    }
 
     #[test]
     fn display_name_falls_back_to_room_id() {

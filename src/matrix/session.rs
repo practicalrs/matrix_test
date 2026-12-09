@@ -122,6 +122,14 @@ impl PersistedClientSession {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "session.json".to_owned());
         let tmp = dir.join(format!(".{file_name}.tmp-{}", std::process::id()));
+        // A crashed process with the same PID may have left this file
+        // behind; `write_private_file` refuses to reuse an existing file.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(AppError::io("removing stale", &tmp, e));
+            }
+            _ => {}
+        }
 
         let result = write_private_file(&tmp, &json)
             .and_then(|()| {
@@ -404,6 +412,23 @@ mod tests {
     }
 
     #[test]
+    fn stale_temp_file_of_this_process_does_not_block_saving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.json");
+        let stale = tmp
+            .path()
+            .join(format!(".session.json.tmp-{}", std::process::id()));
+        std::fs::write(&stale, b"left by a crashed process").unwrap();
+        let session = sample();
+        session.save(&path).unwrap();
+        assert!(!stale.exists());
+        assert_eq!(
+            PersistedClientSession::load(&path, &profile("alice")).unwrap(),
+            session
+        );
+    }
+
+    #[test]
     fn save_replaces_existing_file_atomically() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session.json");
@@ -459,6 +484,16 @@ mod tests {
             std::fs::write(&path, contents).unwrap();
             let err = PersistedClientSession::load(&path, &profile("alice")).unwrap_err();
             assert!(matches!(err, AppError::SessionMalformed { .. }), "{err:?}");
+            // The way out names the directory to delete, since `login`
+            // refuses while the file exists.
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!(
+                    "delete the profile directory ({})",
+                    tmp.path().display()
+                )),
+                "{msg}"
+            );
         }
     }
 
